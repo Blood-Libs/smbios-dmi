@@ -1,0 +1,382 @@
+/// DMTF SMBIOS 32-bit (`_SM_` / `_DMI_`, 31B) and 64-bit (`_SM3_`, 24B) Entry
+/// Point parsers, autodetector (`parse_entry_point`), and canonical writers with
+/// automatic mod-256 checksum computation. Zero heap allocations on all parse
+/// and array-encode paths.
+namespace smbios_dmi
+
+// ---------------------------------------------------------------------------
+// 32-Bit Entry Point Structure (SMBIOS 2.1+, `_SM_` + `_DMI_`, 31 bytes)
+// ---------------------------------------------------------------------------
+
+/// Parsed SMBIOS 2.1+ 32-bit Entry Point Structure (`_SM_`).
+@derive(Copy, Eq, Show)
+pub struct SmbiosEntryPoint32 {
+    /// Primary EPS checksum byte at offset `0x04`.
+    pub checksum: u8,
+    /// Declared EPS length at offset `0x05` (standard `0x1F` = 31; `0x1E` in 2.1 errata).
+    pub entry_point_length: u8,
+    /// SMBIOS specification major version at offset `0x06`.
+    pub major: u8,
+    /// SMBIOS specification minor version at offset `0x07`.
+    pub minor: u8,
+    /// Maximum size (in bytes) of the largest SMBIOS structure at offset `0x08`.
+    pub max_struct_size: u16,
+    /// Entry Point revision at offset `0x0A` (`0x00` for SMBIOS 2.1+).
+    pub entry_point_revision: u8,
+    /// Formatted area bytes at offsets `0x0B..0x10`.
+    pub formatted_area: [u8; 5],
+    /// Intermediate Entry Point (`_DMI_`) checksum byte at offset `0x15`.
+    pub intermediate_checksum: u8,
+    /// Total byte length of the SMBIOS Structure Table at offset `0x16`.
+    pub table_length: u16,
+    /// 32-bit physical starting address of the Structure Table at offset `0x18`.
+    pub table_address: u32,
+    /// Total number of SMBIOS structures present in the table at offset `0x1C`.
+    pub struct_count: u16,
+    /// SMBIOS BCD revision at offset `0x1E` (`0x00` means rely on `major`/`minor`).
+    pub bcd_revision: u8,
+}
+
+/// Construct a 32-bit Entry Point with valid defaults ready for encoding.
+pub fn SmbiosEntryPoint32.new(
+    major: u8,
+    minor: u8,
+    max_struct_size: u16,
+    table_length: u16,
+    table_address: u32,
+    struct_count: u16,
+) -> SmbiosEntryPoint32 {
+    SmbiosEntryPoint32 {
+        checksum: 0u8,
+        entry_point_length: 31u8,
+        major,
+        minor,
+        max_struct_size,
+        entry_point_revision: 0u8,
+        formatted_area: [0u8, 0u8, 0u8, 0u8, 0u8],
+        intermediate_checksum: 0u8,
+        table_length,
+        table_address,
+        struct_count,
+        bcd_revision: 0u8,
+    }
+}
+
+/// Parse and validate a 32-bit SMBIOS Entry Point (`_SM_`), verifying both the
+/// primary EPS checksum (`0..entry_point_length`) and the intermediate `_DMI_`
+/// anchor & checksum (`0x10..0x1F`). Zero heap allocations.
+pub fn SmbiosEntryPoint32.parse(data: [u8]) -> SmbiosEntryPoint32 fails { SmbiosError } {
+    if data.len() < SMBIOS32_MIN_LEN {
+        fail .Truncated { needed: SMBIOS32_MIN_LEN, available: data.len() }
+    }
+    if data[0u64] != 0x5Fu8 || data[1u64] != 0x53u8 || data[2u64] != 0x4Du8 || data[3u64] != 0x5Fu8 {
+        fail .InvalidAnchor
+    }
+
+    let ep_len: u8 = data[5u64]
+    let ep_len_u64: u64 = ep_len.to_u64()
+    if ep_len < SMBIOS32_MIN_DECLARED_LEN || ep_len_u64 > data.len() {
+        fail .InvalidEntryPointLength { length: ep_len, min_length: SMBIOS32_MIN_DECLARED_LEN }
+    }
+
+    let eps_sum: u8 = checksum_sum_u8(data[0u64..ep_len_u64])
+    if eps_sum != 0u8 {
+        fail .InvalidChecksum { sum: eps_sum }
+    }
+
+    // Verify intermediate `_DMI_` anchor at offset 0x10..0x15
+    if data[16u64] != 0x5Fu8
+        || data[17u64] != 0x44u8
+        || data[18u64] != 0x4Du8
+        || data[19u64] != 0x49u8
+        || data[20u64] != 0x5Fu8
+    {
+        fail .InvalidIntermediateAnchor
+    }
+
+    // Verify intermediate IEPS checksum over offsets 0x10..0x1F (15 bytes)
+    let ieps_sum: u8 = checksum_sum_u8(data[SMBIOS32_IEPS_OFFSET..SMBIOS32_IEPS_OFFSET + SMBIOS32_IEPS_LEN])
+    if ieps_sum != 0u8 {
+        fail .InvalidIntermediateChecksum { sum: ieps_sum }
+    }
+
+    SmbiosEntryPoint32 {
+        checksum: data[4u64],
+        entry_point_length: ep_len,
+        major: data[6u64],
+        minor: data[7u64],
+        max_struct_size: std.bytes.load_u16_le(data, 8u64),
+        entry_point_revision: data[10u64],
+        formatted_area: [data[11u64], data[12u64], data[13u64], data[14u64], data[15u64]],
+        intermediate_checksum: data[21u64],
+        table_length: std.bytes.load_u16_le(data, 22u64),
+        table_address: std.bytes.load_u32_le(data, 24u64),
+        struct_count: std.bytes.load_u16_le(data, 28u64),
+        bcd_revision: data[30u64],
+    }
+}
+
+/// Return the SMBIOS specification version reported by this 32-bit Entry Point.
+@inline(always)
+pub fn SmbiosEntryPoint32.version(ep: SmbiosEntryPoint32) -> SmbiosVersion {
+    SmbiosVersion.new(ep.major, ep.minor, 0u8)
+}
+
+/// Encode this 32-bit Entry Point into a stack `[u8; 31]` array with both
+/// `_DMI_` intermediate checksum (`0x15`) and `_SM_` primary checksum (`0x04`)
+/// automatically computed. Zero heap allocations.
+pub fn SmbiosEntryPoint32.encode_to_array(ep: SmbiosEntryPoint32) -> [u8; 31] {
+    let out: [u8; 31] = [0u8; 31]
+    // Anchor "_SM_"
+    out[0u64] = 0x5Fu8
+    out[1u64] = 0x53u8
+    out[2u64] = 0x4Du8
+    out[3u64] = 0x5Fu8
+    out[4u64] = 0u8
+    out[5u64] = 31u8
+    out[6u64] = ep.major
+    out[7u64] = ep.minor
+    out[8u64] = (ep.max_struct_size & 0xFFu16).to_u8()
+    out[9u64] = (ep.max_struct_size >> 8u16).to_u8()
+    out[10u64] = ep.entry_point_revision
+    out[11u64] = ep.formatted_area[0u64]
+    out[12u64] = ep.formatted_area[1u64]
+    out[13u64] = ep.formatted_area[2u64]
+    out[14u64] = ep.formatted_area[3u64]
+    out[15u64] = ep.formatted_area[4u64]
+    // Intermediate Anchor "_DMI_"
+    out[16u64] = 0x5Fu8
+    out[17u64] = 0x44u8
+    out[18u64] = 0x4Du8
+    out[19u64] = 0x49u8
+    out[20u64] = 0x5Fu8
+    out[21u64] = 0u8
+    out[22u64] = (ep.table_length & 0xFFu16).to_u8()
+    out[23u64] = (ep.table_length >> 8u16).to_u8()
+    out[24u64] = (ep.table_address & 0xFFu32).to_u8()
+    out[25u64] = ((ep.table_address >> 8u32) & 0xFFu32).to_u8()
+    out[26u64] = ((ep.table_address >> 16u32) & 0xFFu32).to_u8()
+    out[27u64] = ((ep.table_address >> 24u32) & 0xFFu32).to_u8()
+    out[28u64] = (ep.struct_count & 0xFFu16).to_u8()
+    out[29u64] = (ep.struct_count >> 8u16).to_u8()
+    out[30u64] = ep.bcd_revision
+
+    // Compute IEPS checksum first (offsets 0x10..0x1F), then EPS checksum (offsets 0x00..0x1F)
+    out[21u64] = compute_checksum_byte(out[16u64..31u64], 5u64)
+    out[4u64] = compute_checksum_byte(out[0u64..31u64], 4u64)
+    out
+}
+
+/// Append the canonical 31-byte checksummed 32-bit Entry Point to `out`.
+pub fn SmbiosEntryPoint32.encode_into(ep: SmbiosEntryPoint32, mut out: std.bytes.Bytes) {
+    let arr: [u8; 31] = ep.encode_to_array()
+    out.push_bytes(arr)
+}
+
+// ---------------------------------------------------------------------------
+// 64-Bit Entry Point Structure (SMBIOS 3.0+, `_SM3_`, 24 bytes)
+// ---------------------------------------------------------------------------
+
+/// Parsed SMBIOS 3.0+ 64-bit Entry Point Structure (`_SM3_`).
+@derive(Copy, Eq, Show)
+pub struct SmbiosEntryPoint64 {
+    /// Primary EPS checksum byte at offset `0x05`.
+    pub checksum: u8,
+    /// Declared EPS length at offset `0x06` (standard `0x18` = 24).
+    pub entry_point_length: u8,
+    /// SMBIOS specification major version at offset `0x07`.
+    pub major: u8,
+    /// SMBIOS specification minor version at offset `0x08`.
+    pub minor: u8,
+    /// SMBIOS specification document revision at offset `0x09`.
+    pub docrev: u8,
+    /// Entry Point revision at offset `0x0A` (`0x01` for SMBIOS 3.0+).
+    pub entry_point_revision: u8,
+    /// Reserved byte at offset `0x0B` (`0x00`).
+    pub reserved: u8,
+    /// Maximum size (in bytes) of the SMBIOS Structure Table at offset `0x0C`.
+    pub table_max_size: u32,
+    /// 64-bit physical starting address of the Structure Table at offset `0x10`.
+    pub table_address: u64,
+}
+
+/// Construct a 64-bit Entry Point (`_SM3_`) with valid defaults ready for encoding.
+pub fn SmbiosEntryPoint64.new(
+    major: u8,
+    minor: u8,
+    docrev: u8,
+    table_max_size: u32,
+    table_address: u64,
+) -> SmbiosEntryPoint64 {
+    SmbiosEntryPoint64 {
+        checksum: 0u8,
+        entry_point_length: 24u8,
+        major,
+        minor,
+        docrev,
+        entry_point_revision: 1u8,
+        reserved: 0u8,
+        table_max_size,
+        table_address,
+    }
+}
+
+/// Parse and validate a 64-bit SMBIOS 3.0+ Entry Point (`_SM3_`), verifying the
+/// anchor, declared length, and mod-256 checksum over `0..entry_point_length`.
+/// Zero heap allocations.
+pub fn SmbiosEntryPoint64.parse(data: [u8]) -> SmbiosEntryPoint64 fails { SmbiosError } {
+    if data.len() < SMBIOS64_MIN_LEN {
+        fail .Truncated { needed: SMBIOS64_MIN_LEN, available: data.len() }
+    }
+    if data[0u64] != 0x5Fu8
+        || data[1u64] != 0x53u8
+        || data[2u64] != 0x4Du8
+        || data[3u64] != 0x33u8
+        || data[4u64] != 0x5Fu8
+    {
+        fail .InvalidAnchor
+    }
+
+    let ep_len: u8 = data[6u64]
+    let ep_len_u64: u64 = ep_len.to_u64()
+    if ep_len_u64 < SMBIOS64_MIN_LEN || ep_len_u64 > data.len() {
+        fail .InvalidEntryPointLength { length: ep_len, min_length: 24u8 }
+    }
+
+    let sum: u8 = checksum_sum_u8(data[0u64..ep_len_u64])
+    if sum != 0u8 {
+        fail .InvalidChecksum { sum }
+    }
+
+    SmbiosEntryPoint64 {
+        checksum: data[5u64],
+        entry_point_length: ep_len,
+        major: data[7u64],
+        minor: data[8u64],
+        docrev: data[9u64],
+        entry_point_revision: data[10u64],
+        reserved: data[11u64],
+        table_max_size: std.bytes.load_u32_le(data, 12u64),
+        table_address: std.bytes.load_u64_le(data, 16u64),
+    }
+}
+
+/// Return the SMBIOS specification version reported by this 64-bit Entry Point.
+@inline(always)
+pub fn SmbiosEntryPoint64.version(ep: SmbiosEntryPoint64) -> SmbiosVersion {
+    SmbiosVersion.new(ep.major, ep.minor, ep.docrev)
+}
+
+/// Encode this 64-bit Entry Point into a stack `[u8; 24]` array with automatic
+/// mod-256 checksum at offset `0x05`. Zero heap allocations.
+pub fn SmbiosEntryPoint64.encode_to_array(ep: SmbiosEntryPoint64) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    // Anchor "_SM3_"
+    out[0u64] = 0x5Fu8
+    out[1u64] = 0x53u8
+    out[2u64] = 0x4Du8
+    out[3u64] = 0x33u8
+    out[4u64] = 0x5Fu8
+    out[5u64] = 0u8
+    out[6u64] = 24u8
+    out[7u64] = ep.major
+    out[8u64] = ep.minor
+    out[9u64] = ep.docrev
+    out[10u64] = ep.entry_point_revision
+    out[11u64] = ep.reserved
+    out[12u64] = (ep.table_max_size & 0xFFu32).to_u8()
+    out[13u64] = ((ep.table_max_size >> 8u32) & 0xFFu32).to_u8()
+    out[14u64] = ((ep.table_max_size >> 16u32) & 0xFFu32).to_u8()
+    out[15u64] = ((ep.table_max_size >> 24u32) & 0xFFu32).to_u8()
+    out[16u64] = (ep.table_address & 0xFFu64).to_u8()
+    out[17u64] = ((ep.table_address >> 8u64) & 0xFFu64).to_u8()
+    out[18u64] = ((ep.table_address >> 16u64) & 0xFFu64).to_u8()
+    out[19u64] = ((ep.table_address >> 24u64) & 0xFFu64).to_u8()
+    out[20u64] = ((ep.table_address >> 32u64) & 0xFFu64).to_u8()
+    out[21u64] = ((ep.table_address >> 40u64) & 0xFFu64).to_u8()
+    out[22u64] = ((ep.table_address >> 48u64) & 0xFFu64).to_u8()
+    out[23u64] = ((ep.table_address >> 56u64) & 0xFFu64).to_u8()
+
+    out[5u64] = compute_checksum_byte(out[0u64..24u64], 5u64)
+    out
+}
+
+/// Append the canonical 24-byte checksummed 64-bit Entry Point to `out`.
+pub fn SmbiosEntryPoint64.encode_into(ep: SmbiosEntryPoint64, mut out: std.bytes.Bytes) {
+    let arr: [u8; 24] = ep.encode_to_array()
+    out.push_bytes(arr)
+}
+
+// ---------------------------------------------------------------------------
+// Unified Entry Point Autodetection (`_SM3_` vs `_SM_`)
+// ---------------------------------------------------------------------------
+
+/// Either a 32-bit (`_SM_`) or 64-bit (`_SM3_`) validated SMBIOS Entry Point.
+@derive(Copy, Eq, Show)
+pub enum SmbiosEntryPoint {
+    /// SMBIOS 2.1+ 32-bit Entry Point (`_SM_` / `_DMI_`).
+    V32(SmbiosEntryPoint32)
+    /// SMBIOS 3.0+ 64-bit Entry Point (`_SM3_`).
+    V64(SmbiosEntryPoint64)
+}
+
+/// Autodetect and parse an SMBIOS Entry Point (`_SM3_` or `_SM_`) with zero
+/// heap allocations.
+pub fn parse_entry_point(data: [u8]) -> SmbiosEntryPoint fails { SmbiosError } {
+    if data.len() < 4u64 {
+        fail .Truncated { needed: 4u64, available: data.len() }
+    }
+    if data.len() >= 5u64
+        && data[0u64] == 0x5Fu8
+        && data[1u64] == 0x53u8
+        && data[2u64] == 0x4Du8
+        && data[3u64] == 0x33u8
+        && data[4u64] == 0x5Fu8
+    {
+        return .V64(SmbiosEntryPoint64.parse(data)?)
+    }
+    if data[0u64] == 0x5Fu8
+        && data[1u64] == 0x53u8
+        && data[2u64] == 0x4Du8
+        && data[3u64] == 0x5Fu8
+    {
+        return .V32(SmbiosEntryPoint32.parse(data)?)
+    }
+    fail .InvalidAnchor
+}
+
+/// Return the SMBIOS specification version reported by either Entry Point variant.
+@inline(always)
+pub fn SmbiosEntryPoint.version(ep: SmbiosEntryPoint) -> SmbiosVersion {
+    match ep {
+        .V32(e32) => e32.version(),
+        .V64(e64) => e64.version(),
+    }
+}
+
+/// Returns `true` if this is a 64-bit (`_SM3_`) Entry Point.
+@inline(always)
+pub fn SmbiosEntryPoint.is_64bit(ep: SmbiosEntryPoint) -> bool {
+    match ep {
+        .V64(_) => true,
+        .V32(_) => false,
+    }
+}
+
+/// Maximum Structure Table size reported by this Entry Point (in bytes).
+@inline(always)
+pub fn SmbiosEntryPoint.table_max_size(ep: SmbiosEntryPoint) -> u32 {
+    match ep {
+        .V32(e32) => e32.table_length.to_u32(),
+        .V64(e64) => e64.table_max_size,
+    }
+}
+
+/// Physical Structure Table starting address reported by this Entry Point.
+@inline(always)
+pub fn SmbiosEntryPoint.table_address(ep: SmbiosEntryPoint) -> u64 {
+    match ep {
+        .V32(e32) => e32.table_address.to_u64(),
+        .V64(e64) => e64.table_address,
+    }
+}

@@ -1,0 +1,1073 @@
+/// Unit tests covering all typed SMBIOS views (Types 0, 1, 2, 3, 4, 7, 9, 11,
+/// 16, 17, 19, 22, 32, 38, 41, 43, 126, 127), SMBIOS 2.6+ mixed-endian UUID
+/// formatting, extended-capacity / extended-core-count indirections, upstream
+/// DMTF/smbios-lib byte vectors, `TypedStructureView` dispatch, `SmbiosWriter`
+/// round-trips, and `scan_smbios_summary`.
+namespace smbios_dmi
+
+priv fn eq_str(raw: Option<[u8]>, expected: str) -> bool {
+    let .Some(b) = raw else { return false }
+    let eb: [u8] = expected
+    if b.len() != eb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] != eb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "type0_bios_info_standard_and_extended_rom_sizes" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    // Standard ROM size: raw=0x7F => 64 KiB * 128 = 8192 KiB (8 MiB)
+    w.write_bios_info(BiosInfoSpec {
+        handle: 0x0000u16,
+        vendor: "American Megatrends International, LLC.",
+        version: "2.40",
+        starting_address_segment: 0xF000u16,
+        release_date: "08/15/2025",
+        rom_size_raw: 0x7Fu8,
+        characteristics: 0x0000_0000_0008_0890u64,
+        characteristics_ext1: 0x03u8,
+        characteristics_ext2: 0x0Du8, // bit 3 UEFI
+        major_release: 2u8,
+        minor_release: 40u8,
+        ec_major_release: 1u8,
+        ec_minor_release: 5u8,
+        extended_rom_size_raw: 0u16,
+    })?
+    // Extended ROM size: raw=0xFF, ext=0x0020 (32 MiB) and VM flag (bit 4)
+    w.write_bios_info(BiosInfoSpec {
+        handle: 0x0001u16,
+        vendor: "EDK II",
+        version: "edk2-202508",
+        release_date: "09/01/2025",
+        rom_size_raw: 0xFFu8,
+        characteristics_ext2: 0x18u8, // UEFI + VM
+        extended_rom_size_raw: 0x0020u16, // 32 MiB
+    })?
+    // Extended ROM size in GB: bits 15:14 == 01b, val=2 => 2 GiB
+    w.write_bios_info(BiosInfoSpec {
+        handle: 0x0002u16,
+        vendor: "Coreboot",
+        version: "4.24",
+        rom_size_raw: 0xFFu8,
+        extended_rom_size_raw: 0x4002u16,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let it: StructureIter = SmbiosTableView.new(buf.view_of(), .None).iter()
+
+    let .Some(r0) = it.next() else { assert false; return }
+    let b0: BiosInfoView = BiosInfoView.from_raw(r0)?
+    assert eq_str(b0.vendor(), "American Megatrends International, LLC.")
+    assert eq_str(b0.version(), "2.40")
+    assert eq_str(b0.release_date(), "08/15/2025")
+    assert b0.starting_address_segment() == .Some(0xF000u16)
+    assert b0.rom_size() == .Some(.Kilobytes(8192u32))
+    assert b0.effective_rom_size_bytes() == .Some(8_388_608u64)
+    assert b0.characteristics_low() == .Some(0x0008_0890u32)
+    assert b0.major_release() == .Some(2u8) && b0.minor_release() == .Some(40u8)
+    assert b0.ec_major_release() == .Some(1u8) && b0.ec_minor_release() == .Some(5u8)
+    assert b0.is_uefi_supported() && !b0.is_virtual_machine()
+
+    let .Some(r1) = it.next() else { assert false; return }
+    let b1: BiosInfoView = BiosInfoView.from_raw(r1)?
+    assert b1.rom_size() == .Some(.SeeExtendedRomSize)
+    assert b1.extended_rom_size() == .Some(.Megabytes(32u32))
+    assert b1.effective_rom_size_bytes() == .Some(33_554_432u64)
+    assert b1.is_uefi_supported() && b1.is_virtual_machine()
+
+    let .Some(r2) = it.next() else { assert false; return }
+    let b2: BiosInfoView = BiosInfoView.from_raw(r2)?
+    assert b2.extended_rom_size() == .Some(.Gigabytes(2u32))
+    assert b2.effective_rom_size_bytes() == .Some(2_147_483_648u64)
+}
+
+test "type1_system_info_and_smbios26_mixed_endian_uuid" {
+    // Official DMTF DSP0134 Table 10 mixed-endian UUID example:
+    // Wire bytes: 33 22 11 00 55 44 77 66 88 99 AA BB CC DD EE FF
+    // Expected:   "00112233-4455-6677-8899-aabbccddeeff"
+    let dmtf_uuid: SystemUuid = SystemUuid {
+        bytes: [
+            0x33u8, 0x22u8, 0x11u8, 0x00u8,
+            0x55u8, 0x44u8,
+            0x77u8, 0x66u8,
+            0x88u8, 0x99u8,
+            0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8,
+        ],
+    }
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_system_info(SystemInfoSpec {
+        handle: 0x0001u16,
+        manufacturer: "Supermicro",
+        product_name: "AS-2125HS-TNR",
+        version: "0123456789",
+        serial_number: "S987654X202501",
+        uuid: dmtf_uuid,
+        wake_up_type: 0x06u8,
+        sku_number: "SKU-EPYC-9654",
+        family: "Hyper-2U",
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let tbl: SmbiosTableView = SmbiosTableView.new(buf.view_of(), .None)
+    let .Some(raw) = tbl.find_first_type(TYPE_SYSTEM_INFO) else { assert false; return }
+    let sys: SystemInfoView = SystemInfoView.from_raw(raw)?
+
+    assert eq_str(sys.manufacturer(), "Supermicro")
+    assert eq_str(sys.product_name(), "AS-2125HS-TNR")
+    assert eq_str(sys.version(), "0123456789")
+    assert eq_str(sys.serial_number(), "S987654X202501")
+    assert eq_str(sys.sku_number(), "SKU-EPYC-9654")
+    assert eq_str(sys.family(), "Hyper-2U")
+    assert sys.wake_up_type() == .Some(0x06u8)
+    assert sys.wake_up_type_enum() == .Some(.PowerSwitch)
+
+    let .Some(u) = sys.uuid() else { assert false; return }
+    assert u.time_low() == 0x0011_2233u32
+    assert u.time_mid() == 0x4455u16
+    assert u.time_hi_and_version() == 0x6677u16
+    assert u.clock_seq_hi_and_reserved() == 0x88u8
+    assert u.clock_seq_low() == 0x99u8
+    assert u.kind() is .Present(_)
+    assert u.to_uuid_str() == "00112233-4455-6677-8899-aabbccddeeff"
+
+    // BufferTooSmall error check
+    let small: [u8; 35] = [0u8; 35]
+    let r_small: Result<u64, SmbiosError> = try { u.format_uuid_into(mut small)? }
+    assert r_small is .Err(.BufferTooSmall { needed: 36u64, available: 35u64 })
+}
+
+test "system_uuid_special_all_zeros_and_all_ones" {
+    let zeros: SystemUuid = SystemUuid { bytes: [0u8; 16] }
+    assert zeros.is_all_zeros() && !zeros.is_all_ones()
+    assert zeros.kind() == .NotPresentSettable
+
+    let ones: SystemUuid = SystemUuid { bytes: [0xFFu8; 16] }
+    assert ones.is_all_ones() && !ones.is_all_zeros()
+    assert ones.kind() == .NotPresent
+
+    let r_short: Result<SystemUuid, SmbiosError> = try { SystemUuid.from_slice([1u8, 2u8, 3u8])? }
+    assert r_short is .Err(.Truncated { needed: 16u64, available: 3u64 })
+}
+
+test "type2_baseboard_info_and_contained_handles" {
+    // Craft a Type 2 with 2 contained object handles at offsets 0x0F and 0x11
+    let body: [u8; 15] = [
+        1u8, // manufacturer
+        2u8, // product
+        3u8, // version
+        4u8, // serial
+        5u8, // asset_tag
+        0x09u8, // feature_flags (hosting + replaceable)
+        6u8, // location
+        0x03u8, 0x00u8, // chassis_handle = 0x0003
+        0x0Au8, // board_type = Motherboard
+        2u8,    // contained_object_handle_count = 2
+        0x10u8, 0x00u8, // handle[0] = 0x0010
+        0x11u8, 0x00u8, // handle[1] = 0x0011
+    ]
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_raw(TYPE_BASEBOARD_INFO, 0x0002u16, body, [
+        "Supermicro", "H13DSH", "1.02", "ZM2501001234", "AT-MB-01", "Slot 0",
+    ])?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_BASEBOARD_INFO) else {
+        assert false
+        return
+    }
+    let bb: BaseboardInfoView = BaseboardInfoView.from_raw(raw)?
+    assert eq_str(bb.manufacturer(), "Supermicro")
+    assert eq_str(bb.product(), "H13DSH")
+    assert eq_str(bb.version(), "1.02")
+    assert eq_str(bb.serial_number(), "ZM2501001234")
+    assert eq_str(bb.asset_tag(), "AT-MB-01")
+    assert bb.feature_flags() == .Some(0x09u8)
+    assert eq_str(bb.location_in_chassis(), "Slot 0")
+    assert bb.chassis_handle() == .Some(0x0003u16)
+    assert bb.board_type() == .Some(0x0Au8)
+    assert bb.contained_object_handle_count() == .Some(2u8)
+    assert bb.contained_object_handle(0u8) == .Some(0x0010u16)
+    assert bb.contained_object_handle(1u8) == .Some(0x0011u16)
+    assert bb.contained_object_handle(2u8) is .None
+}
+
+test "type3_chassis_info_lock_bit_and_variable_contained_elements" {
+    // 2 contained elements x 3 bytes each = 6 bytes => SKU sits at 0x15 + 6 = 0x1B
+    let body: [u8; 24] = [
+        1u8,    // 0x04 manufacturer
+        0x97u8, // 0x05 lock_present=true (0x80) | RackMount (0x17)
+        2u8,    // 0x06 version
+        3u8,    // 0x07 serial
+        4u8,    // 0x08 asset_tag
+        0x03u8, // 0x09 bootup_state = Safe
+        0x03u8, // 0x0A power_supply_state = Safe
+        0x03u8, // 0x0B thermal_state = Safe
+        0x03u8, // 0x0C security_status = None
+        0x78u8, 0x56u8, 0x34u8, 0x12u8, // 0x0D oem_defined
+        2u8,    // 0x11 height = 2U
+        2u8,    // 0x12 power_cords = 2
+        2u8,    // 0x13 contained_element_count = 2
+        3u8,    // 0x14 contained_element_record_length = 3
+        0x01u8, 0x00u8, 0x02u8, // element 0
+        0x02u8, 0x01u8, 0x04u8, // element 1
+        5u8,    // 0x1B sku_number = string 5
+    ]
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_raw(TYPE_CHASSIS_INFO, 0x0003u16, body, [
+        "Supermicro", "CSE-216", "C2160001", "RACK-A04", "SKU-CHASSIS-2U",
+    ])?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_CHASSIS_INFO) else {
+        assert false
+        return
+    }
+    let ch: ChassisInfoView = ChassisInfoView.from_raw(raw)?
+    assert eq_str(ch.manufacturer(), "Supermicro")
+    assert ch.chassis_type() == .Some(0x17u8)
+    assert ch.lock_present() == .Some(true)
+    assert eq_str(ch.version(), "CSE-216")
+    assert eq_str(ch.serial_number(), "C2160001")
+    assert eq_str(ch.asset_tag(), "RACK-A04")
+    assert ch.bootup_state() == .Some(3u8)
+    assert ch.power_supply_state() == .Some(3u8)
+    assert ch.thermal_state() == .Some(3u8)
+    assert ch.security_status() == .Some(3u8)
+    assert ch.oem_defined() == .Some(0x1234_5678u32)
+    assert ch.height() == .Some(2u8)
+    assert ch.power_cords() == .Some(2u8)
+    assert eq_str(ch.sku_number(), "SKU-CHASSIS-2U")
+}
+
+test "type4_processor_info_standard_and_extended_core_count2" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    // Standard 96-core / 192-thread EPYC
+    w.write_processor_info(ProcessorInfoSpec {
+        handle: 0x0004u16,
+        socket_designation: "P0",
+        processor_type: 0x03u8,
+        family: 0xFEu8,
+        manufacturer: "Advanced Micro Devices, Inc.",
+        processor_id: 0x178B_FBFF_00A1_0F11u64,
+        version: "AMD EPYC 9654 96-Core Processor",
+        voltage: 0x8Bu8, // 1.1V
+        external_clock: 100u16,
+        max_speed: 3700u16,
+        current_speed: 2400u16,
+        status: 0x41u8,
+        upgrade: 0x49u8,
+        l1_cache_handle: 0x0007u16,
+        l2_cache_handle: 0x0008u16,
+        l3_cache_handle: 0x0009u16,
+        serial_number: "CPU0-SN",
+        asset_tag: "CPU0-AT",
+        part_number: "100-000000789",
+        core_count: 96u8,
+        core_enabled: 96u8,
+        thread_count: 192u8,
+        characteristics: 0x00FCu16,
+        family2: 0x006Bu16,
+        core_count2: 96u16,
+        core_enabled2: 96u16,
+        thread_count2: 192u16,
+        thread_enabled: 192u16,
+    })?
+    // Many-core >255 CPU using `0xFF -> core_count2 / thread_count2` indirection
+    w.write_processor_info(ProcessorInfoSpec {
+        handle: 0x0005u16,
+        socket_designation: "P1",
+        family: 0xFEu8,
+        manufacturer: "Ampere",
+        version: "AmpereOne 288-Core",
+        voltage: 0x89u8, // 0.9V
+        status: 0x41u8,
+        core_count: 0xFFu8,
+        core_enabled: 0xFFu8,
+        thread_count: 0xFFu8,
+        family2: 0x0101u16,
+        core_count2: 288u16,
+        core_enabled2: 288u16,
+        thread_count2: 576u16,
+        thread_enabled: 576u16,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let it: StructureIter = SmbiosTableView.new(buf.view_of(), .None).iter()
+
+    let .Some(r0) = it.next() else { assert false; return }
+    let c0: ProcessorInfoView = ProcessorInfoView.from_raw(r0)?
+    assert eq_str(c0.socket_designation(), "P0")
+    assert eq_str(c0.manufacturer(), "Advanced Micro Devices, Inc.")
+    assert eq_str(c0.version(), "AMD EPYC 9654 96-Core Processor")
+    assert c0.processor_id() == .Some(0x178B_FBFF_00A1_0F11u64)
+    assert c0.voltage_tenths_v() == .Some(11u8)
+    assert c0.external_clock() == .Some(100u16)
+    assert c0.max_speed() == .Some(3700u16)
+    assert c0.current_speed() == .Some(2400u16)
+    assert c0.is_socket_populated()
+    assert c0.l1_cache_handle() == .Some(0x0007u16)
+    assert c0.l2_cache_handle() == .Some(0x0008u16)
+    assert c0.l3_cache_handle() == .Some(0x0009u16)
+    assert c0.effective_family() == .Some(0x006Bu16)
+    assert c0.effective_core_count() == .Some(96u16)
+    assert c0.effective_core_enabled() == .Some(96u16)
+    assert c0.effective_thread_count() == .Some(192u16)
+
+    let .Some(r1) = it.next() else { assert false; return }
+    let c1: ProcessorInfoView = ProcessorInfoView.from_raw(r1)?
+    assert c1.core_count() == .Some(0xFFu8)
+    assert c1.effective_core_count() == .Some(288u16)
+    assert c1.effective_core_enabled() == .Some(288u16)
+    assert c1.effective_thread_count() == .Some(576u16)
+    assert c1.effective_family() == .Some(0x0101u16)
+    assert c1.voltage_tenths_v() == .Some(9u8)
+}
+
+test "type7_cache_info_1k_64k_and_size2_indirection" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    // L1: 6144 KiB (1 KiB granularity)
+    w.write_cache_info(CacheInfoSpec {
+        handle: 0x0007u16,
+        socket_designation: "L1 - Cache",
+        config: 0x0180u16, // enabled, L1 (level bits 0 -> +1 = 1)
+        max_size: 6144u16,
+        installed_size: 6144u16,
+        max_size2: 6144u32,
+        installed_size2: 6144u32,
+    })?
+    // L2: 96 MiB using 64 KiB granularity bit 15 (96 * 16 = 1536 blocks of 64 KiB)
+    w.write_cache_info(CacheInfoSpec {
+        handle: 0x0008u16,
+        socket_designation: "L2 - Cache",
+        config: 0x0181u16, // enabled, L2
+        max_size: 0x8000u16 | 1536u16,
+        installed_size: 0x8000u16 | 1536u16,
+        max_size2: 0x8000_0000u32 | 1536u32,
+        installed_size2: 0x8000_0000u32 | 1536u32,
+    })?
+    // L3: 384 MiB using `0xFFFF -> max_size2` (384 * 16 = 6144 blocks of 64 KiB)
+    w.write_cache_info(CacheInfoSpec {
+        handle: 0x0009u16,
+        socket_designation: "L3 - Cache",
+        config: 0x0182u16, // enabled, L3
+        max_size: 0xFFFFu16,
+        installed_size: 0xFFFFu16,
+        max_size2: 0x8000_0000u32 | 6144u32,
+        installed_size2: 0x8000_0000u32 | 6144u32,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let it: StructureIter = SmbiosTableView.new(buf.view_of(), .None).iter()
+
+    let .Some(r0) = it.next() else { assert false; return }
+    let l1: CacheInfoView = CacheInfoView.from_raw(r0)?
+    assert l1.cache_level() == .Some(1u8) && l1.is_enabled()
+    assert l1.effective_max_size_kb() == .Some(6144u64)
+    assert l1.effective_installed_size_kb() == .Some(6144u64)
+
+    let .Some(r1) = it.next() else { assert false; return }
+    let l2: CacheInfoView = CacheInfoView.from_raw(r1)?
+    assert l2.cache_level() == .Some(2u8)
+    assert l2.effective_max_size_kb() == .Some(98_304u64) // 96 MiB
+
+    let .Some(r2) = it.next() else { assert false; return }
+    let l3: CacheInfoView = CacheInfoView.from_raw(r2)?
+    assert l3.cache_level() == .Some(3u8)
+    assert l3.max_size() == .Some(0xFFFFu16)
+    assert l3.effective_max_size_kb() == .Some(393_216u64) // 384 MiB
+    assert l3.effective_installed_size_kb() == .Some(393_216u64)
+}
+
+test "type9_system_slot_pcie_bdf_decode" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_system_slot(SystemSlotSpec {
+        handle: 0x0009u16,
+        designation: "PCIE_SLOT1",
+        slot_type: 0xC6u8, // PCIe Gen 5 x16
+        data_bus_width: 0x0Du8,
+        current_usage: 0x04u8,
+        slot_length: 0x04u8,
+        slot_id: 0x0001u16,
+        segment_group: 0x0000u16,
+        bus: 0x41u8,
+        device_function: (0x03u8 << 3u8) | 0x01u8,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_SYSTEM_SLOT) else {
+        assert false
+        return
+    }
+    let sl: SystemSlotView = SystemSlotView.from_raw(raw)?
+    assert eq_str(sl.designation(), "PCIE_SLOT1")
+    assert sl.slot_type() == .Some(0xC6u8)
+    assert sl.data_bus_width() == .Some(0x0Du8)
+    assert sl.current_usage() == .Some(0x04u8)
+    assert sl.slot_length() == .Some(0x04u8)
+    assert sl.slot_id() == .Some(1u16)
+    assert sl.segment_group() == .Some(0u16)
+    assert sl.bus() == .Some(0x41u8)
+    assert sl.pci_device() == .Some(3u8)
+    assert sl.pci_function() == .Some(1u8)
+}
+
+test "type11_oem_strings_upstream_vector" {
+    // Exact byte vector from upstream smbios-lib oem_strings.rs unit test
+    let raw_bytes: [u8; 113] = [
+        0x0Bu8, 0x05u8, 0x04u8, 0x00u8, 0x03u8,
+        0x41u8, 0x42u8, 0x53u8, 0x20u8, 0x37u8, 0x30u8, 0x2Fu8, 0x37u8, 0x31u8,
+        0x20u8, 0x36u8, 0x30u8, 0x20u8, 0x36u8, 0x31u8, 0x20u8, 0x36u8, 0x32u8, 0x20u8, 0x36u8, 0x33u8, 0x3Bu8, 0x00u8,
+        0x46u8, 0x42u8, 0x59u8, 0x54u8, 0x45u8, 0x23u8, 0x32u8, 0x55u8, 0x33u8, 0x45u8, 0x33u8, 0x58u8, 0x34u8, 0x37u8,
+        0x36u8, 0x4Au8, 0x36u8, 0x53u8, 0x36u8, 0x62u8, 0x37u8, 0x42u8, 0x37u8, 0x48u8, 0x37u8, 0x4Du8, 0x37u8, 0x51u8,
+        0x37u8, 0x54u8, 0x37u8, 0x57u8, 0x37u8, 0x61u8, 0x37u8, 0x6Au8, 0x37u8, 0x6Du8, 0x61u8, 0x33u8, 0x61u8, 0x70u8,
+        0x61u8, 0x71u8, 0x61u8, 0x75u8, 0x62u8, 0x37u8, 0x2Eu8, 0x51u8, 0x33u8, 0x3Bu8, 0x00u8,
+        0x42u8, 0x55u8, 0x49u8, 0x4Cu8, 0x44u8, 0x49u8, 0x44u8, 0x23u8, 0x31u8, 0x33u8, 0x57u8, 0x57u8, 0x43u8, 0x44u8,
+        0x43u8, 0x38u8, 0x36u8, 0x30u8, 0x31u8, 0x23u8, 0x53u8, 0x41u8, 0x42u8, 0x41u8, 0x23u8, 0x44u8, 0x41u8, 0x42u8,
+        0x41u8, 0x3Bu8, 0x00u8, 0x00u8,
+    ]
+    let pair: (RawStructureView, u64) = RawStructureView.parse_prefix(raw_bytes)?
+    let oem: OemStringsView = OemStringsView.from_raw(pair.0)?
+    assert oem.count() == .Some(3u8)
+    assert eq_str(oem.get_string(1u8), "ABS 70/71 60 61 62 63;")
+    assert eq_str(oem.get_string(2u8), "FBYTE#2U3E3X476J6S6b7B7H7M7Q7T7W7a7j7ma3apaqaub7.Q3;")
+    assert eq_str(oem.get_string(3u8), "BUILDID#13WWCDC8601#SABA#DABA;")
+    assert oem.get_string(4u8) is .None
+}
+
+test "type16_physical_memory_array_standard_and_extended_capacity" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    // Standard: 512 GiB in KiB (536_870_912 KiB)
+    w.write_physical_memory_array(PhysicalMemoryArraySpec {
+        handle: 0x0010u16,
+        max_capacity_kb: 536_870_912u32,
+        number_of_devices: 16u16,
+        ext_max_capacity_bytes: 0u64,
+    })
+    // Extended: 0x8000_0000 -> 4 TiB in bytes
+    w.write_physical_memory_array(PhysicalMemoryArraySpec {
+        handle: 0x0011u16,
+        max_capacity_kb: 0x8000_0000u32,
+        number_of_devices: 24u16,
+        ext_max_capacity_bytes: 4_398_046_511_104u64,
+    })
+    let buf: Vec<u8> = w.into_vec()
+    let it: StructureIter = SmbiosTableView.new(buf.view_of(), .None).iter()
+
+    let .Some(r0) = it.next() else { assert false; return }
+    let a0: PhysicalMemoryArrayView = PhysicalMemoryArrayView.from_raw(r0)?
+    assert a0.location() == .Some(0x03u8)
+    assert a0.use_kind() == .Some(0x03u8)
+    assert a0.error_correction() == .Some(0x05u8)
+    assert a0.number_of_devices() == .Some(16u16)
+    assert a0.effective_max_capacity_bytes() == .Some(549_755_813_888u64)
+
+    let .Some(r1) = it.next() else { assert false; return }
+    let a1: PhysicalMemoryArrayView = PhysicalMemoryArrayView.from_raw(r1)?
+    assert a1.max_capacity_kb() == .Some(0x8000_0000u32)
+    assert a1.ext_max_capacity_bytes() == .Some(4_398_046_511_104u64)
+    assert a1.effective_max_capacity_bytes() == .Some(4_398_046_511_104u64)
+}
+
+test "type17_memory_device_ddr4_ddr5_extended_size_0x7fff_and_empty" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    // 1. Standard 16 GiB DDR4 (16384 MiB fits in 16-bit size field)
+    w.write_memory_device(MemoryDeviceSpec {
+        handle: 0x0020u16,
+        array_handle: 0x0010u16,
+        total_width: 72u16,
+        data_width: 64u16,
+        size_raw: 16384u16,
+        form_factor: 0x09u8,
+        device_locator: "DIMMA1",
+        bank_locator: "P0_Node0_Channel0",
+        memory_type: 0x1Au8, // DDR4
+        speed_mts: 3200u16,
+        manufacturer: "Samsung",
+        serial_number: "339A1001",
+        asset_tag: "DIMM-01",
+        part_number: "M393A2K43DB3-CWE",
+        attributes: 0x02u8,
+        extended_size_mb: 0u32,
+        configured_speed_mts: 3200u16,
+        min_voltage_mv: 1200u16,
+        max_voltage_mv: 1200u16,
+        configured_voltage_mv: 1200u16,
+    })?
+    // 2. Large 64 GiB DDR5 using `0x7FFF -> extended_size_mb = 65536`
+    w.write_memory_device(MemoryDeviceSpec {
+        handle: 0x0021u16,
+        array_handle: 0x0010u16,
+        size_raw: 0x7FFFu16,
+        device_locator: "DIMMB1",
+        bank_locator: "P0_Node0_Channel1",
+        memory_type: 0x22u8, // DDR5
+        speed_mts: 5600u16,
+        manufacturer: "SK Hynix",
+        serial_number: "44AB2002",
+        asset_tag: "DIMM-02",
+        part_number: "HMCG94AGBRA181N",
+        attributes: 0x02u8,
+        extended_size_mb: 65536u32,
+        configured_speed_mts: 4800u16,
+        min_voltage_mv: 1100u16,
+        max_voltage_mv: 1100u16,
+        configured_voltage_mv: 1100u16,
+    })?
+    // 3. Unpopulated DIMM slot (`size_raw == 0`)
+    w.write_memory_device(MemoryDeviceSpec {
+        handle: 0x0022u16,
+        size_raw: 0u16,
+        device_locator: "DIMMC1",
+        memory_type: 0x02u8,
+        speed_mts: 0u16,
+        extended_size_mb: 0u32,
+        configured_speed_mts: 0u16,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let it: StructureIter = SmbiosTableView.new(buf.view_of(), .None).iter()
+
+    let .Some(r0) = it.next() else { assert false; return }
+    let d0: MemoryDeviceView = MemoryDeviceView.from_raw(r0)?
+    assert d0.memory_type_enum() == .Some(.Ddr4)
+    assert d0.size_mb() == .Some(16384u64)
+    assert d0.size_bytes() == .Some(17_179_869_184u64)
+    assert d0.effective_speed_mts() == .Some(3200u32)
+    assert d0.rank() == .Some(2u8)
+    assert eq_str(d0.manufacturer(), "Samsung")
+    assert eq_str(d0.part_number(), "M393A2K43DB3-CWE")
+
+    let .Some(r1) = it.next() else { assert false; return }
+    let d1: MemoryDeviceView = MemoryDeviceView.from_raw(r1)?
+    assert d1.memory_type_enum() == .Some(.Ddr5)
+    assert d1.size_raw() == .Some(0x7FFFu16)
+    assert d1.extended_size_mb() == .Some(65536u32)
+    assert d1.size_mb() == .Some(65536u64)
+    assert d1.size_bytes() == .Some(68_719_476_736u64)
+    assert d1.effective_speed_mts() == .Some(5600u32)
+    assert d1.effective_configured_speed_mts() == .Some(4800u32)
+    assert d1.min_voltage_mv() == .Some(1100u16)
+    assert d1.configured_voltage_mv() == .Some(1100u16)
+
+    let .Some(r2) = it.next() else { assert false; return }
+    let d2: MemoryDeviceView = MemoryDeviceView.from_raw(r2)?
+    assert d2.size_mb() == .Some(0u64)
+    assert d2.effective_speed_mts() is .None
+}
+
+test "type19_memory_array_mapped_addr_upstream_and_64bit_ext" {
+    // Exact byte vector from upstream memory_array_mapped_address.rs unit test
+    let upstream: [u8; 33] = [
+        0x13u8, 0x1Fu8, 0x3Fu8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0x00u8,
+        0x3Eu8, 0x00u8, 0x04u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8,
+    ]
+    let p: (RawStructureView, u64) = RawStructureView.parse_prefix(upstream)?
+    let m0: MemoryArrayMappedAddrView = MemoryArrayMappedAddrView.from_raw(p.0)?
+    assert m0.starting_address_kb() == .Some(0u32)
+    assert m0.ending_address_kb() == .Some(16_777_215u32)
+    assert m0.array_handle() == .Some(62u16)
+    assert m0.partition_width() == .Some(4u8)
+    assert m0.effective_starting_address_bytes() == .Some(0u64)
+    assert m0.effective_ending_address_bytes() == .Some(17_179_869_183u64)
+
+    // 64-bit extended mapped address (>4 TiB)
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_memory_array_mapped_addr(MemoryArrayMappedAddrSpec {
+        handle: 0x0040u16,
+        starting_address_kb: 0xFFFF_FFFFu32,
+        ending_address_kb: 0xFFFF_FFFFu32,
+        array_handle: 0x0010u16,
+        partition_width: 8u8,
+        ext_starting_address: 0x0000_0001_0000_0000u64,
+        ext_ending_address: 0x0000_0080_FFFF_FFFFu64,
+    })
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(r1) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_MEMORY_ARRAY_MAPPED_ADDR) else {
+        assert false
+        return
+    }
+    let m1: MemoryArrayMappedAddrView = MemoryArrayMappedAddrView.from_raw(r1)?
+    assert m1.effective_starting_address_bytes() == .Some(0x0000_0001_0000_0000u64)
+    assert m1.effective_ending_address_bytes() == .Some(0x0000_0080_FFFF_FFFFu64)
+}
+
+test "type22_portable_battery_multiplier_and_sbds" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_portable_battery(PortableBatterySpec {
+        handle: 0x0016u16,
+        location: "Rear Bay 0",
+        manufacturer: "SMP",
+        manufacture_date: "04/12/2025",
+        serial_number: "BAT-9901",
+        device_name: "L22M4P71",
+        device_chemistry: 0x06u8, // Lithium-ion
+        design_capacity: 8600u16,
+        design_voltage_mv: 15440u16,
+        sbds_version_number: "1.1",
+        max_error_percent: 2u8,
+        sbds_serial_number: 0x1234u16,
+        sbds_manufacture_date: 0x5A8Cu16,
+        sbds_device_chemistry: "LiP",
+        design_capacity_multiplier: 10u8,
+        oem_specific: 0xCAFE_BABEu32,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_PORTABLE_BATTERY) else {
+        assert false
+        return
+    }
+    let bat: PortableBatteryView = PortableBatteryView.from_raw(raw)?
+    assert eq_str(bat.location(), "Rear Bay 0")
+    assert eq_str(bat.manufacturer(), "SMP")
+    assert eq_str(bat.device_name(), "L22M4P71")
+    assert eq_str(bat.sbds_version_number(), "1.1")
+    assert eq_str(bat.sbds_device_chemistry(), "LiP")
+    assert bat.design_capacity() == .Some(8600u16)
+    assert bat.design_voltage_mv() == .Some(15440u16)
+    assert bat.design_capacity_multiplier() == .Some(10u8)
+    assert bat.effective_design_capacity_mwh() == .Some(86_000u64)
+    assert bat.oem_specific() == .Some(0xCAFE_BABEu32)
+}
+
+test "type32_system_boot_info_upstream_vectors" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_system_boot_info(0x0025u16, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+    w.write_system_boot_info(0x0026u16, [0x02u8, 0x01u8])?
+    let buf: Vec<u8> = w.into_vec()
+    let it: StructureIter = SmbiosTableView.new(buf.view_of(), .None).iter()
+
+    let .Some(r0) = it.next() else { assert false; return }
+    let sb0: SystemBootInfoView = SystemBootInfoView.from_raw(r0)?
+    assert sb0.boot_status() == .Some(0u8)
+    let .Some(bs0) = sb0.boot_status_bytes() else { assert false; return }
+    assert bs0.len() == 10u64
+
+    let .Some(r1) = it.next() else { assert false; return }
+    let sb1: SystemBootInfoView = SystemBootInfoView.from_raw(r1)?
+    assert sb1.boot_status() == .Some(2u8)
+    let .Some(bs1) = sb1.boot_status_bytes() else { assert false; return }
+    assert bs1.len() == 2u64 && bs1[0u64] == 2u8 && bs1[1u64] == 1u8
+}
+
+test "type38_ipmi_device_type41_onboard_and_type43_tpm" {
+    // Upstream Type 41 byte vector (`i219`, Ethernet enabled, dev 31 fn 6)
+    let upstream_t41: [u8; 17] = [
+        0x29u8, 0x0Bu8, 0x3Bu8, 0x00u8,
+        0x01u8, 0x85u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xFEu8,
+        0x69u8, 0x32u8, 0x31u8, 0x39u8, 0x00u8, 0x00u8,
+    ]
+    let p41: (RawStructureView, u64) = RawStructureView.parse_prefix(upstream_t41)?
+    let ob: OnboardExtendedView = OnboardExtendedView.from_raw(p41.0)?
+    assert eq_str(ob.reference_designation(), "i219")
+    assert ob.device_type() == .Some(5u8) // Ethernet
+    assert ob.is_enabled() == .Some(true)
+    assert ob.device_type_instance() == .Some(1u8)
+    assert ob.segment_group() == .Some(0u16)
+    assert ob.bus() == .Some(0u8)
+    assert ob.pci_device() == .Some(31u8)
+    assert ob.pci_function() == .Some(6u8)
+
+    // Type 38 + Type 43 via writer
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_ipmi_device(IpmiDeviceSpec {
+        handle: 0x0026u16,
+        interface_type: 0x01u8, // KCS
+        ipmi_spec_revision: 0x20u8,
+        i2c_slave_address: 0x20u8,
+        nv_storage_address: 0xFFu8,
+        base_address: 0x0000_0000_0000_0CA3u64,
+        base_address_modifier: 0x00u8,
+        interrupt_number: 0x05u8,
+    })
+    w.write_tpm_device(TpmDeviceSpec {
+        handle: 0x002Bu16,
+        vendor_id: [0x49u8, 0x46u8, 0x58u8, 0x00u8], // "IFX\0"
+        major_spec_version: 2u8,
+        minor_spec_version: 0u8,
+        firmware_version_1: 0x0007_0055u32,
+        firmware_version_2: 0x0000_1200u32,
+        description: "Infineon SLB9672 TPM 2.0",
+        characteristics: 0x0000_0000_0000_0008u64,
+        oem_defined: 0x0102_0304u32,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let it: StructureIter = SmbiosTableView.new(buf.view_of(), .None).iter()
+
+    let .Some(r38) = it.next() else { assert false; return }
+    let ipmi: IpmiDeviceView = IpmiDeviceView.from_raw(r38)?
+    assert ipmi.interface_type() == .Some(1u8)
+    assert ipmi.ipmi_spec_revision() == .Some(0x20u8)
+    assert ipmi.base_address() == .Some(0x0CA3u64)
+    assert ipmi.interrupt_number() == .Some(5u8)
+
+    let .Some(r43) = it.next() else { assert false; return }
+    let tpm: TpmDeviceView = TpmDeviceView.from_raw(r43)?
+    let .Some(vid) = tpm.vendor_id() else { assert false; return }
+    assert vid.len() == 4u64 && vid[0u64] == 0x49u8 && vid[1u64] == 0x46u8 && vid[2u64] == 0x58u8
+    assert tpm.major_spec_version() == .Some(2u8)
+    assert tpm.minor_spec_version() == .Some(0u8)
+    assert tpm.firmware_version_1() == .Some(0x0007_0055u32)
+    assert tpm.firmware_version_2() == .Some(0x0000_1200u32)
+    assert eq_str(tpm.description(), "Infineon SLB9672 TPM 2.0")
+    assert tpm.characteristics() == .Some(8u64)
+    assert tpm.oem_defined() == .Some(0x0102_0304u32)
+}
+
+test "typed_dispatch_type_mismatch_and_unknown_oem_inactive" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_raw(TYPE_INACTIVE, 0x00FEu16, [], [])?
+    w.write_raw(192u8, 0x00C0u16, [0xAAu8, 0xBBu8], ["OEM-DATA"])?
+    w.write_end_of_table(0x00FFu16)
+    let buf: Vec<u8> = w.into_vec()
+    let it: StructureIter = SmbiosTableView.new(buf.view_of(), .None).iter()
+
+    let .Some(r0) = it.next() else { assert false; return }
+    assert r0.to_typed() is .Inactive(_)
+    let r_mm: Result<BiosInfoView, SmbiosError> = try { BiosInfoView.from_raw(r0)? }
+    assert r_mm is .Err(.TypeMismatch { expected: 0u8, actual: 126u8 })
+
+    let .Some(r1) = it.next() else { assert false; return }
+    assert r1.to_typed() is .Unknown(_)
+    let r_mm2: Result<TpmDeviceView, SmbiosError> = try { TpmDeviceView.from_raw(r1)? }
+    assert r_mm2 is .Err(.TypeMismatch { expected: 43u8, actual: 192u8 })
+
+    let .Some(r2) = it.next() else { assert false; return }
+    assert r2.to_typed() is .EndOfTable(_)
+    let eot: EndOfTableView = EndOfTableView.from_raw(r2)?
+    assert eot.header().handle == 0x00FFu16
+}
+
+test "writer_rejects_invalid_strings_and_oversized_structures" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+
+    // Empty string in raw string list
+    let r_empty: Result<(), SmbiosError> = try { w.write_raw(11u8, 1u16, [1u8], [""])? }
+    assert r_empty is .Err(.InvalidStringPayload)
+
+    // Embedded NUL byte in string
+    let r_nul: Result<(), SmbiosError> = try {
+        w.write_bios_info(BiosInfoSpec { vendor: "Bad\0Vendor" })?
+    }
+    assert r_nul is .Err(.InvalidStringPayload)
+
+    // Formatted body > 251 bytes (header 4 + body > 255)
+    let big: [u8; 252] = [0u8; 252]
+    let r_big: Result<(), SmbiosError> = try { w.write_raw(128u8, 2u16, big, [])? }
+    assert r_big is .Err(.StructureTooLarge { length: 256u64 })
+
+    // Boot info status length 0 or > 10
+    let r_boot0: Result<(), SmbiosError> = try { w.write_system_boot_info(3u16, [])? }
+    assert r_boot0 is .Err(.StructureTooLarge { .. })
+}
+
+test "full_server_roundtrip_writer_entry_points_and_summary" {
+    let w: SmbiosWriter = SmbiosWriter.with_capacity(2048u64)
+    w.write_bios_info(BiosInfoSpec {
+        handle: 0x0000u16, vendor: "AMI", version: "3.1", release_date: "01/01/2026",
+        rom_size_raw: 0xFFu8, extended_rom_size_raw: 0x0020u16, characteristics_ext2: 0x08u8,
+    })?
+    w.write_system_info(SystemInfoSpec {
+        handle: 0x0001u16, manufacturer: "Dell Inc.", product_name: "PowerEdge R760",
+        version: "1.0", serial_number: "SRV-001",
+        uuid: SystemUuid { bytes: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8] },
+        sku_number: "SKU-R760", family: "PowerEdge",
+    })?
+    w.write_baseboard_info(BaseboardInfoSpec {
+        handle: 0x0002u16, manufacturer: "Dell Inc.", product: "0X1234",
+    })?
+    w.write_chassis_info(ChassisInfoSpec {
+        handle: 0x0003u16, manufacturer: "Dell Inc.", height: 2u8, power_cords: 2u8,
+    })?
+    // 2 sockets x 64 cores / 128 threads = 128 cores / 256 threads
+    w.write_processor_info(ProcessorInfoSpec {
+        handle: 0x0004u16, socket_designation: "CPU1", status: 0x41u8,
+        core_count: 64u8, core_enabled: 64u8, thread_count: 128u8,
+    })?
+    w.write_processor_info(ProcessorInfoSpec {
+        handle: 0x0005u16, socket_designation: "CPU2", status: 0x41u8,
+        core_count: 64u8, core_enabled: 64u8, thread_count: 128u8,
+    })?
+    // 3 caches: 4 MiB + 64 MiB + 256 MiB = 324 MiB = 331,776 KiB
+    w.write_cache_info(CacheInfoSpec { handle: 0x0007u16, socket_designation: "L1", installed_size: 4096u16 })?
+    w.write_cache_info(CacheInfoSpec { handle: 0x0008u16, socket_designation: "L2", installed_size: 0x8000u16 | 1024u16 })?
+    w.write_cache_info(CacheInfoSpec { handle: 0x0009u16, socket_designation: "L3", installed_size: 0xFFFFu16, installed_size2: 0x8000_0000u32 | 4096u32 })?
+    w.write_system_slot(SystemSlotSpec { handle: 0x000Au16, designation: "SLOT1" })?
+    w.write_physical_memory_array(PhysicalMemoryArraySpec { handle: 0x0010u16, number_of_devices: 4u16 })
+    // 2 x 64 GiB DDR5 + 1 empty = 131,072 MiB
+    w.write_memory_device(MemoryDeviceSpec { handle: 0x0011u16, size_raw: 0x7FFFu16, extended_size_mb: 65536u32, device_locator: "A1" })?
+    w.write_memory_device(MemoryDeviceSpec { handle: 0x0012u16, size_raw: 0x7FFFu16, extended_size_mb: 65536u32, device_locator: "B1" })?
+    w.write_memory_device(MemoryDeviceSpec { handle: 0x0013u16, size_raw: 0u16, extended_size_mb: 0u32, device_locator: "C1" })?
+    w.write_onboard_extended(OnboardExtendedSpec { handle: 0x0029u16, reference_designation: "NIC1" })?
+    w.write_tpm_device(TpmDeviceSpec { handle: 0x002Bu16, major_spec_version: 2u8, minor_spec_version: 0u8, description: "TPM 2.0" })?
+    w.write_end_of_table(0x007Fu16)
+
+    let ep32_raw: [u8; 31] = w.encode_entry_point32(3u8, 6u8, 0x000F_0000u32)?
+    let ep64_raw: [u8; 24] = w.encode_entry_point64(3u8, 6u8, 0u8, 0x7E00_0000u64)?
+    let struct_count_written: u16 = w.structure_count()
+    let tbl_bytes: Vec<u8> = w.into_vec()
+
+    let ep32: SmbiosEntryPoint32 = SmbiosEntryPoint32.parse(ep32_raw)?
+    let ep64: SmbiosEntryPoint64 = SmbiosEntryPoint64.parse(ep64_raw)?
+    assert ep32.struct_count == struct_count_written
+    assert ep32.table_length.to_u64() == tbl_bytes.len()
+    assert ep64.table_max_size.to_u64() == tbl_bytes.len()
+
+    let sum: SmbiosSummary = scan_smbios_summary(tbl_bytes.view_of())
+    assert sum.total_structures == 17u32
+    assert sum.has_bios && sum.has_system && sum.has_baseboard && sum.has_chassis && sum.has_tpm && sum.has_end_of_table
+    assert sum.processor_count == 2u16 && sum.populated_processor_count == 2u16
+    assert sum.total_cores == 128u32 && sum.total_threads == 256u32
+    assert sum.cache_count == 3u16 && sum.total_cache_kb == 331_776u64
+    assert sum.slot_count == 1u16
+    assert sum.memory_device_count == 3u16 && sum.populated_dimm_count == 2u16
+    assert sum.total_memory_mb == 131_072u64
+    assert sum.onboard_device_count == 1u16
+    assert sum.tpm_major == 2u8 && sum.tpm_minor == 0u8
+}
+
+test "type0_legacy_smbios21_18byte_missing_optional_fields" {
+    // 18-byte Type 0 (offsets 0x00..0x12) without ext1, ext2, major/minor, or extended_rom_size
+    let body: [u8; 14] = [
+        1u8, 2u8, 0x00u8, 0xE8u8, 3u8, 0x0Fu8,
+        0x90u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_raw(TYPE_BIOS_INFO, 0u16, body, ["Phoenix", "1.0", "01/01/1999"])?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_BIOS_INFO) else {
+        assert false
+        return
+    }
+    let b: BiosInfoView = BiosInfoView.from_raw(raw)?
+    assert eq_str(b.vendor(), "Phoenix")
+    assert b.rom_size() == .Some(.Kilobytes(1024u32))
+    assert b.characteristics_ext1() is .None
+    assert b.characteristics_ext2() is .None
+    assert b.major_release() is .None
+    assert b.extended_rom_size() is .None
+    assert !b.is_uefi_supported() && !b.is_virtual_machine()
+}
+
+test "type1_legacy_smbios20_8byte_no_uuid" {
+    let body: [u8; 4] = [1u8, 2u8, 0u8, 0u8]
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_raw(TYPE_SYSTEM_INFO, 1u16, body, ["IBM", "ThinkPad"])?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_SYSTEM_INFO) else {
+        assert false
+        return
+    }
+    let s: SystemInfoView = SystemInfoView.from_raw(raw)?
+    assert eq_str(s.manufacturer(), "IBM")
+    assert eq_str(s.product_name(), "ThinkPad")
+    assert eq_str(s.version(), "")
+    assert s.uuid() is .None
+    assert s.wake_up_type() is .None
+    assert s.sku_number() is .None
+}
+
+test "type4_unpopulated_socket_and_legacy_voltage_and_family" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_processor_info(ProcessorInfoSpec {
+        handle: 0x0006u16,
+        socket_designation: "CPU2",
+        family: 0xB3u8, // Xeon directly (not 0xFE)
+        voltage: 0x02u8, // bit 7 clear -> legacy supported-voltage bitmap
+        status: 0x00u8, // bit 6 clear -> socket unpopulated
+        core_count: 0u8,
+        core_enabled: 0u8,
+        thread_count: 0u8,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_PROCESSOR_INFO) else {
+        assert false
+        return
+    }
+    let c: ProcessorInfoView = ProcessorInfoView.from_raw(raw)?
+    assert !c.is_socket_populated()
+    assert c.voltage_tenths_v() is .None
+    assert c.effective_family() == .Some(0x00B3u16)
+    let sum: SmbiosSummary = scan_smbios_summary(buf.view_of())
+    assert sum.processor_count == 1u16 && sum.populated_processor_count == 0u16
+}
+
+test "type7_disabled_cache_and_legacy_19byte_missing_size2" {
+    let body: [u8; 15] = [
+        1u8, 0x02u8, 0x00u8, // config = L3, disabled (bit 7 = 0)
+        0xFFu8, 0xFFu8,      // max_size = 0xFFFF (see size2, absent in 19B)
+        0x00u8, 0x00u8,      // installed_size = 0
+        0x20u8, 0x00u8, 0x20u8, 0x00u8, 0u8, 5u8, 5u8, 7u8,
+    ]
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_raw(TYPE_CACHE_INFO, 7u16, body, ["L3-Disabled"])?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_CACHE_INFO) else {
+        assert false
+        return
+    }
+    let c: CacheInfoView = CacheInfoView.from_raw(raw)?
+    assert c.cache_level() == .Some(3u8) && !c.is_enabled()
+    assert c.effective_max_size_kb() is .None
+    assert c.effective_installed_size_kb() == .Some(0u64)
+}
+
+test "type9_non_pci_slot_device_function_0xff_returns_none" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_system_slot(SystemSlotSpec {
+        handle: 0x0009u16,
+        designation: "ISA1",
+        slot_type: 0x03u8,
+        segment_group: 0xFFFFu16,
+        bus: 0xFFu8,
+        device_function: 0xFFu8,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_SYSTEM_SLOT) else {
+        assert false
+        return
+    }
+    let sl: SystemSlotView = SystemSlotView.from_raw(raw)?
+    assert sl.pci_device() is .None && sl.pci_function() is .None
+}
+
+test "type17_kib_granularity_unknown_and_extended_speed_smbios33" {
+    // 1. Legacy 512 KiB module (`0x8000 | 512`) and Unknown (`0xFFFF`)
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_memory_device(MemoryDeviceSpec { handle: 1u16, size_raw: 0x8200u16, memory_type: 0x18u8 })?
+    w.write_memory_device(MemoryDeviceSpec { handle: 2u16, size_raw: 0xFFFFu16, memory_type: 0x24u8 })?
+    // 2. SMBIOS 3.3+ 92-byte Type 17 with speed = 0xFFFF -> extended_speed_mts = 72000 MT/s
+    let body92: [u8; 88] = [0u8; 88]
+    body92[0x0Cu64 - 4u64] = 0x00u8
+    body92[0x0Du64 - 4u64] = 0x40u8 // 16384 MiB
+    body92[0x12u64 - 4u64] = 0x25u8 // MRDIMM
+    body92[0x15u64 - 4u64] = 0xFFu8
+    body92[0x16u64 - 4u64] = 0xFFu8 // speed = 0xFFFF -> extended
+    body92[0x20u64 - 4u64] = 0xFFu8
+    body92[0x21u64 - 4u64] = 0xFFu8 // configured_speed = 0xFFFF -> extended
+    // extended_speed at 0x54 (body offset 0x50) = 72000 = 0x0001_1940
+    body92[0x50u64] = 0x40u8
+    body92[0x51u64] = 0x19u8
+    body92[0x52u64] = 0x01u8
+    body92[0x53u64] = 0x00u8
+    // extended_configured_speed at 0x58 (body offset 0x54) = 68000 = 0x0001_09A0
+    body92[0x54u64] = 0xA0u8
+    body92[0x55u64] = 0x09u8
+    body92[0x56u64] = 0x01u8
+    body92[0x57u64] = 0x00u8
+    w.write_raw(TYPE_MEMORY_DEVICE, 3u16, body92, [])?
+    let buf: Vec<u8> = w.into_vec()
+    let it: StructureIter = SmbiosTableView.new(buf.view_of(), .None).iter()
+
+    let .Some(r0) = it.next() else { assert false; return }
+    let d0: MemoryDeviceView = MemoryDeviceView.from_raw(r0)?
+    assert d0.memory_type_enum() == .Some(.Ddr3)
+    assert d0.size_bytes() == .Some(524_288u64) // 512 KiB
+    assert d0.size_mb() == .Some(0u64)
+
+    let .Some(r1) = it.next() else { assert false; return }
+    let d1: MemoryDeviceView = MemoryDeviceView.from_raw(r1)?
+    assert d1.memory_type_enum() == .Some(.Hbm3)
+    assert d1.size_mb() is .None && d1.size_bytes() is .None
+
+    let .Some(r2) = it.next() else { assert false; return }
+    let d2: MemoryDeviceView = MemoryDeviceView.from_raw(r2)?
+    assert d2.memory_type_enum() == .Some(.Mrdimm)
+    assert d2.effective_speed_mts() == .Some(72_000u32)
+    assert d2.effective_configured_speed_mts() == .Some(68_000u32)
+}
+
+test "type19_legacy_15byte_without_extended_fields" {
+    let body: [u8; 11] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, // start = 0 KB
+        0xFFu8, 0xFFu8, 0x0Fu8, 0x00u8, // end = 1048575 KB
+        0x10u8, 0x00u8,                 // array_handle = 0x0010
+        0x02u8,                         // partition_width = 2
+    ]
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_raw(TYPE_MEMORY_ARRAY_MAPPED_ADDR, 19u16, body, [])?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_MEMORY_ARRAY_MAPPED_ADDR) else {
+        assert false
+        return
+    }
+    let m: MemoryArrayMappedAddrView = MemoryArrayMappedAddrView.from_raw(raw)?
+    assert m.ext_starting_address() is .None
+    assert m.effective_starting_address_bytes() == .Some(0u64)
+    assert m.effective_ending_address_bytes() == .Some(1_073_741_823u64)
+}
+
+test "type22_battery_multiplier_zero_defaults_to_one" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_portable_battery(PortableBatterySpec {
+        handle: 0x0022u16,
+        design_capacity: 4500u16,
+        design_capacity_multiplier: 0u8,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_PORTABLE_BATTERY) else {
+        assert false
+        return
+    }
+    let bat: PortableBatteryView = PortableBatteryView.from_raw(raw)?
+    assert bat.effective_design_capacity_mwh() == .Some(4500u64)
+}
+
+test "type32_short_structure_returns_none_for_boot_status" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_raw(TYPE_SYSTEM_BOOT_INFO, 32u16, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8], [])?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_SYSTEM_BOOT_INFO) else {
+        assert false
+        return
+    }
+    let sb: SystemBootInfoView = SystemBootInfoView.from_raw(raw)?
+    assert sb.boot_status_bytes() is .None
+    assert sb.boot_status() is .None
+}
+
+test "type41_disabled_onboard_device_and_non_pci_bdf" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_onboard_extended(OnboardExtendedSpec {
+        handle: 0x0041u16,
+        reference_designation: "Onboard-Sound-Off",
+        device_type_raw: 0x07u8, // Sound (7), bit 7 clear (disabled)
+        device_type_instance: 1u8,
+        segment_group: 0xFFFFu16,
+        bus: 0xFFu8,
+        device_function: 0xFFu8,
+    })?
+    let buf: Vec<u8> = w.into_vec()
+    let .Some(raw) = SmbiosTableView.new(buf.view_of(), .None).find_first_type(TYPE_ONBOARD_EXTENDED) else {
+        assert false
+        return
+    }
+    let ob: OnboardExtendedView = OnboardExtendedView.from_raw(raw)?
+    assert ob.device_type() == .Some(7u8)
+    assert ob.is_enabled() == .Some(false)
+    assert ob.pci_device() is .None && ob.pci_function() is .None
+}
+
+test "memory_type_and_wakeup_enum_complete_decoding" {
+    assert MemoryType.from_u8(0x12u8) == .Ddr
+    assert MemoryType.from_u8(0x13u8) == .Ddr2
+    assert MemoryType.from_u8(0x18u8) == .Ddr3
+    assert MemoryType.from_u8(0x1Au8) == .Ddr4
+    assert MemoryType.from_u8(0x1Eu8) == .Lpddr4
+    assert MemoryType.from_u8(0x20u8) == .Hbm
+    assert MemoryType.from_u8(0x21u8) == .Hbm2
+    assert MemoryType.from_u8(0x22u8) == .Ddr5
+    assert MemoryType.from_u8(0x23u8) == .Lpddr5
+    assert MemoryType.from_u8(0x24u8) == .Hbm3
+    assert MemoryType.from_u8(0x25u8) == .Mrdimm
+    assert MemoryType.from_u8(0xFEu8) == .OtherCode(0xFEu8)
+
+    assert SystemWakeUpType.from_u8(0x00u8) == .Reserved
+    assert SystemWakeUpType.from_u8(0x05u8) == .LanRemote
+    assert SystemWakeUpType.from_u8(0x06u8) == .PowerSwitch
+    assert SystemWakeUpType.from_u8(0x08u8) == .AcPowerRestored
+    assert SystemWakeUpType.from_u8(0x99u8) == .OtherCode(0x99u8)
+}

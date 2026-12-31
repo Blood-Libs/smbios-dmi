@@ -1,0 +1,365 @@
+/// Unit tests for SMBIOS 32-bit (`_SM_` / `_DMI_`) and 64-bit (`_SM3_`)
+/// Entry Points, autodetection, `StringTableView`, `StringIter`,
+/// `SmbiosTableView`, and loop-safe `StructureIter`.
+namespace smbios_dmi
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "entry_point_32_encode_parse_roundtrip_and_dual_checksums" {
+    let ep: SmbiosEntryPoint32 = SmbiosEntryPoint32.new(
+        2u8, 8u8, 128u16, 2048u16, 0x000F_1234u32, 32u16,
+    )
+    ep.bcd_revision = 0x28u8
+    let raw: [u8; 31] = ep.encode_to_array()
+
+    // Check anchors and dual mod-256 checksums directly
+    assert raw[0u64] == 0x5Fu8 && raw[1u64] == 0x53u8 && raw[2u64] == 0x4Du8 && raw[3u64] == 0x5Fu8
+    assert raw[16u64] == 0x5Fu8 && raw[17u64] == 0x44u8 && raw[18u64] == 0x4Du8 && raw[19u64] == 0x49u8 && raw[20u64] == 0x5Fu8
+    assert verify_checksum(raw[0u64..31u64])
+    assert verify_checksum(raw[16u64..31u64])
+
+    let parsed: SmbiosEntryPoint32 = SmbiosEntryPoint32.parse(raw)?
+    assert parsed.major == 2u8 && parsed.minor == 8u8
+    assert parsed.entry_point_length == 31u8
+    assert parsed.max_struct_size == 128u16
+    assert parsed.table_length == 2048u16
+    assert parsed.table_address == 0x000F_1234u32
+    assert parsed.struct_count == 32u16
+    assert parsed.bcd_revision == 0x28u8
+    assert parsed.version() == SmbiosVersion.new(2u8, 8u8, 0u8)
+    assert parsed.version().at_least(2u8, 6u8)
+    assert !parsed.version().at_least(3u8, 0u8)
+}
+
+test "entry_point_32_smbios21_errata_length_0x1e_accepted" {
+    let ep: SmbiosEntryPoint32 = SmbiosEntryPoint32.new(2u8, 1u8, 64u16, 512u16, 0x000E_0000u32, 10u16)
+    let raw: [u8; 31] = ep.encode_to_array()
+    // Simulate SMBIOS 2.1 errata where entry_point_length is 0x1E (30) and bcd_revision is 0x00
+    raw[5u64] = 30u8
+    raw[30u64] = 0u8
+    raw[21u64] = compute_checksum_byte(raw[16u64..31u64], 5u64)
+    raw[4u64] = compute_checksum_byte(raw[0u64..30u64], 4u64)
+
+    let parsed: SmbiosEntryPoint32 = SmbiosEntryPoint32.parse(raw)?
+    assert parsed.entry_point_length == 30u8
+    assert parsed.major == 2u8 && parsed.minor == 1u8
+}
+
+test "entry_point_32_rejects_bad_anchors_checksums_and_truncation" {
+    let ep: SmbiosEntryPoint32 = SmbiosEntryPoint32.new(2u8, 7u8, 96u16, 1024u16, 0x1000u32, 16u16)
+    let raw: [u8; 31] = ep.encode_to_array()
+
+    // Truncated
+    let r_trunc: Result<SmbiosEntryPoint32, SmbiosError> = try { SmbiosEntryPoint32.parse(raw[0u64..30u64])? }
+    assert r_trunc is .Err(.Truncated { needed: 31u64, available: 30u64 })
+
+    // Bad primary anchor
+    let bad_anc: [u8; 31] = raw
+    bad_anc[0u64] = 0x58u8
+    let r_anc: Result<SmbiosEntryPoint32, SmbiosError> = try { SmbiosEntryPoint32.parse(bad_anc)? }
+    assert r_anc is .Err(.InvalidAnchor)
+
+    // Bad primary checksum
+    let bad_cs: [u8; 31] = raw
+    bad_cs[4u64] = bad_cs[4u64] ^ 0x01u8
+    let r_cs: Result<SmbiosEntryPoint32, SmbiosError> = try { SmbiosEntryPoint32.parse(bad_cs)? }
+    assert r_cs is .Err(.InvalidChecksum { .. })
+
+    // Bad intermediate `_DMI_` anchor (recompute primary checksum so primary passes)
+    let bad_dmi: [u8; 31] = raw
+    bad_dmi[17u64] = 0x58u8
+    bad_dmi[4u64] = compute_checksum_byte(bad_dmi[0u64..31u64], 4u64)
+    let r_dmi: Result<SmbiosEntryPoint32, SmbiosError> = try { SmbiosEntryPoint32.parse(bad_dmi)? }
+    assert r_dmi is .Err(.InvalidIntermediateAnchor)
+
+    // Bad intermediate checksum (recompute primary checksum so primary passes)
+    let bad_ics: [u8; 31] = raw
+    bad_ics[21u64] = bad_ics[21u64] ^ 0x01u8
+    bad_ics[4u64] = compute_checksum_byte(bad_ics[0u64..31u64], 4u64)
+    let r_ics: Result<SmbiosEntryPoint32, SmbiosError> = try { SmbiosEntryPoint32.parse(bad_ics)? }
+    assert r_ics is .Err(.InvalidIntermediateChecksum { .. })
+
+    // Declared length too small
+    let bad_len: [u8; 31] = raw
+    bad_len[5u64] = 20u8
+    let r_len: Result<SmbiosEntryPoint32, SmbiosError> = try { SmbiosEntryPoint32.parse(bad_len)? }
+    assert r_len is .Err(.InvalidEntryPointLength { length: 20u8, min_length: 30u8 })
+}
+
+test "entry_point_64_encode_parse_roundtrip_and_checksum" {
+    let ep: SmbiosEntryPoint64 = SmbiosEntryPoint64.new(
+        3u8, 7u8, 0u8, 4096u32, 0x0000_0001_7E00_0000u64,
+    )
+    let raw: [u8; 24] = ep.encode_to_array()
+
+    assert raw[0u64] == 0x5Fu8 && raw[1u64] == 0x53u8 && raw[2u64] == 0x4Du8 && raw[3u64] == 0x33u8 && raw[4u64] == 0x5Fu8
+    assert verify_checksum(raw[0u64..24u64])
+
+    let parsed: SmbiosEntryPoint64 = SmbiosEntryPoint64.parse(raw)?
+    assert parsed.major == 3u8 && parsed.minor == 7u8 && parsed.docrev == 0u8
+    assert parsed.entry_point_length == 24u8
+    assert parsed.entry_point_revision == 1u8
+    assert parsed.table_max_size == 4096u32
+    assert parsed.table_address == 0x0000_0001_7E00_0000u64
+    assert parsed.version() == SmbiosVersion.new(3u8, 7u8, 0u8)
+    assert parsed.version().at_least(3u8, 6u8)
+}
+
+test "entry_point_64_rejects_bad_anchor_checksum_length_and_truncation" {
+    let ep: SmbiosEntryPoint64 = SmbiosEntryPoint64.new(3u8, 6u8, 0u8, 2048u32, 0x8000_0000u64)
+    let raw: [u8; 24] = ep.encode_to_array()
+
+    let r_trunc: Result<SmbiosEntryPoint64, SmbiosError> = try { SmbiosEntryPoint64.parse(raw[0u64..23u64])? }
+    assert r_trunc is .Err(.Truncated { needed: 24u64, available: 23u64 })
+
+    let bad_anc: [u8; 24] = raw
+    bad_anc[3u64] = 0x32u8
+    let r_anc: Result<SmbiosEntryPoint64, SmbiosError> = try { SmbiosEntryPoint64.parse(bad_anc)? }
+    assert r_anc is .Err(.InvalidAnchor)
+
+    let bad_cs: [u8; 24] = raw
+    bad_cs[5u64] = bad_cs[5u64] ^ 0x40u8
+    let r_cs: Result<SmbiosEntryPoint64, SmbiosError> = try { SmbiosEntryPoint64.parse(bad_cs)? }
+    assert r_cs is .Err(.InvalidChecksum { .. })
+
+    let bad_len: [u8; 24] = raw
+    bad_len[6u64] = 32u8
+    let r_len: Result<SmbiosEntryPoint64, SmbiosError> = try { SmbiosEntryPoint64.parse(bad_len)? }
+    assert r_len is .Err(.InvalidEntryPointLength { length: 32u8, min_length: 24u8 })
+}
+
+test "parse_entry_point_autodetects_sm3_and_sm_and_rejects_garbage" {
+    let b32: std.bytes.Bytes = std.bytes.Bytes.new()
+    SmbiosEntryPoint32.new(2u8, 8u8, 100u16, 1000u16, 0xABCD_0000u32, 12u16).encode_into(mut b32)
+    let ep32: SmbiosEntryPoint = parse_entry_point(b32.view_of())?
+    assert !ep32.is_64bit()
+    assert ep32.version() == SmbiosVersion.new(2u8, 8u8, 0u8)
+    assert ep32.table_max_size() == 1000u32
+    assert ep32.table_address() == 0xABCD_0000u64
+
+    let b64: std.bytes.Bytes = std.bytes.Bytes.new()
+    SmbiosEntryPoint64.new(3u8, 6u8, 1u8, 8192u32, 0x0000_0002_0000_1000u64).encode_into(mut b64)
+    let ep64: SmbiosEntryPoint = parse_entry_point(b64.view_of())?
+    assert ep64.is_64bit()
+    assert ep64.version() == SmbiosVersion.new(3u8, 6u8, 1u8)
+    assert ep64.table_max_size() == 8192u32
+    assert ep64.table_address() == 0x0000_0002_0000_1000u64
+
+    let r_short: Result<SmbiosEntryPoint, SmbiosError> = try { parse_entry_point([0x5Fu8, 0x53u8])? }
+    assert r_short is .Err(.Truncated { needed: 4u64, available: 2u64 })
+
+    let r_bad: Result<SmbiosEntryPoint, SmbiosError> = try { parse_entry_point([0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8])? }
+    assert r_bad is .Err(.InvalidAnchor)
+}
+
+test "string_table_empty_index_zero_and_out_of_range" {
+    let empty: StringTableView = StringTableView.from_section([])
+    assert empty.is_empty()
+    assert empty.count() == 0u64
+
+    // Index 0 always resolves to empty slice per DSP0134 Section 6.1.3
+    let .Some(s0) = empty.get_string(0u8) else { assert false; return }
+    assert s0.len() == 0u64
+    assert empty.get_string(1u8) is .None
+
+    let r_err: Result<u64, SmbiosError> = try { empty.get_string_checked(1u8)?.len() }
+    assert r_err is .Err(.InvalidStringIndex { index: 1u8 })
+
+    let it: StringIter = empty.iter()
+    assert it.next() is .None
+}
+
+test "string_table_multi_string_utf8_and_invalid_utf8" {
+    // Ported from upstream smbios-lib strings.rs test: ASCII + UTF-8 emoji + invalid UTF-8 + ASCII
+    let raw: [u8; 46] = [
+        0x65u8, 0x6Eu8, 0x7Cu8, 0x55u8, 0x53u8, 0x00u8,                         // 1: "en|US"
+        0x48u8, 0x65u8, 0x61u8, 0x72u8, 0x74u8, 0x3Du8, 240u8, 159u8, 146u8, 150u8, 0x00u8, // 2: "Heart=💖"
+        0x45u8, 0x72u8, 0x72u8, 0x3Du8, 0xFFu8, 0xFEu8, 0x00u8,                 // 3: invalid UTF-8
+        0x6Au8, 0x61u8, 0x7Cu8, 0x4Au8, 0x50u8, 0x7Cu8, 0x75u8, 0x6Eu8, 0x69u8, 0x63u8, 0x6Fu8, 0x64u8, 0x65u8, // 4: "ja|JP|unicode"
+        0x00u8, 0x6Fu8, 0x6Bu8, 0x00u8, 0x6Cu8, 0x61u8, 0x73u8, 0x74u8, 0x21u8, // 5: "ok", 6: "last!"
+    ]
+    let st: StringTableView = StringTableView.from_section(raw)
+    assert !st.is_empty()
+    assert st.count() == 6u64
+
+    assert st.get_owned_str(0u8)? == ""
+    assert st.get_owned_str(1u8)? == "en|US"
+    assert st.get_owned_str(2u8)? == "Heart=💖"
+
+    let r_bad_utf8: Result<u64, SmbiosError> = try { st.get_utf8_bytes(3u8)?.len() }
+    assert r_bad_utf8 is .Err(.InvalidUtf8)
+    let r_bad_str: Result<str, SmbiosError> = try { st.get_owned_str(3u8)? }
+    assert r_bad_str is .Err(.InvalidUtf8)
+
+    assert st.get_owned_str(4u8)? == "ja|JP|unicode"
+    assert st.get_owned_str(5u8)? == "ok"
+    assert st.get_owned_str(6u8)? == "last!"
+    assert st.get_string(7u8) is .None
+
+    let it: StringIter = st.iter()
+    let seen: u64 = 0u64
+    loop {
+        let .Some(_) = it.next() else { break }
+        seen += 1u64
+    }
+    assert seen == 6u64
+}
+
+test "structure_iter_stops_at_end_of_table_and_ignores_trailing_padding" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_oem_strings(0x000Au16, ["Alpha", "Beta"])?
+    w.write_end_of_table(0x007Fu16)
+    let bytes: Vec<u8> = w.into_vec()
+    // Append garbage / another fake structure AFTER Type 127 End-of-Table
+    bytes.push(0x0Bu8)
+    bytes.push(0x05u8)
+    bytes.push(0x99u8)
+    bytes.push(0x00u8)
+    bytes.push(0x01u8)
+    bytes.push(0x58u8)
+    bytes.push(0x00u8)
+    bytes.push(0x00u8)
+
+    let tbl: SmbiosTableView = SmbiosTableView.new(bytes.view_of(), .Some(SmbiosVersion.new(3u8, 6u8, 0u8)))
+    assert tbl.count_structures() == 2u32
+    assert tbl.find_by_handle(0x000Au16) is .Some(_)
+    assert tbl.find_by_handle(0x007Fu16) is .Some(_)
+    // Structure after Type 127 must NOT be visible
+    assert tbl.find_by_handle(0x0099u16) is .None
+}
+
+test "structure_iter_terminates_cleanly_on_malformed_headers_and_unterminated_strings" {
+    // 1. Header with length = 0 (must NOT loop forever!)
+    let zero_len: [u8; 8] = [0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let tbl0: SmbiosTableView = SmbiosTableView.new(zero_len, .None)
+    assert tbl0.count_structures() == 0u32
+    let it0: StructureIter = tbl0.iter()
+    let r0: Result<Option<RawStructureView>, SmbiosError> = try { it0.next_checked()? }
+    assert r0 is .Err(.InvalidStructureHeader { length: 0u8 })
+
+    // 2. Header with length = 3 (< 4)
+    let len3: [u8; 8] = [0x01u8, 0x03u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let it3: StructureIter = SmbiosTableView.new(len3, .None).iter()
+    assert it3.next() is .None
+
+    // 3. Unterminated string section (no `\0\0`)
+    let unterm: [u8; 10] = [0x0Bu8, 0x05u8, 0x01u8, 0x00u8, 0x01u8, 0x41u8, 0x42u8, 0x43u8, 0x00u8, 0x44u8]
+    let it_u: StructureIter = SmbiosTableView.new(unterm, .None).iter()
+    assert it_u.next() is .None
+    let it_u2: StructureIter = SmbiosTableView.new(unterm, .None).iter()
+    let ru: Result<Option<RawStructureView>, SmbiosError> = try { it_u2.next_checked()? }
+    assert ru is .Err(.UnterminatedStringTable { offset: 5u64 })
+}
+
+test "table_view_limits_and_entry_point_clamping" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_oem_strings(1u16, ["One"])?
+    w.write_oem_strings(2u16, ["Two"])?
+    w.write_oem_strings(3u16, ["Three"])?
+    w.write_end_of_table(4u16)
+    let raw: Vec<u8> = w.into_vec()
+
+    let lim: SmbiosLimits = SmbiosLimits { max_structures: 2u32 }
+    let tbl: SmbiosTableView = SmbiosTableView.with_limits(raw.view_of(), .None, lim)
+    assert tbl.count_structures() == 2u32
+
+    let it_c: StructureIter = tbl.iter()
+    assert it_c.next_checked()? is .Some(_)
+    assert it_c.next_checked()? is .Some(_)
+    let r_lim: Result<Option<RawStructureView>, SmbiosError> = try { it_c.next_checked()? }
+    assert r_lim is .Err(.StructureLimitExceeded { count: 2u32, max: 2u32 })
+
+    // Clamp via 64-bit entry point with smaller table_max_size
+    let ep64: SmbiosEntryPoint64 = SmbiosEntryPoint64.new(3u8, 6u8, 0u8, 12u32, 0x1000u64)
+    let clamped: SmbiosTableView = SmbiosTableView.from_entry_point64(ep64, raw.view_of())
+    assert clamped.raw_bytes().len() == 12u64
+    assert clamped.version == .Some(SmbiosVersion.new(3u8, 6u8, 0u8))
+}
+
+priv fn checked_field_str_len(st: RawStructureView, off: u64) -> u64 fails { SmbiosError } {
+    let b: [u8] = st.field_string_checked(off)?
+    b.len()
+}
+
+test "raw_structure_field_accessors_and_bounds_safety" {
+    let raw_struct: [u8; 14] = [
+        0x0Bu8, 0x06u8, 0x34u8, 0x12u8, // header: type=11, len=6, handle=0x1234
+        0x01u8, 0xABu8,                 // body: str_idx=1, extra=0xAB
+        0x4Fu8, 0x4Bu8, 0x00u8,         // string 1: "OK\0"
+        0x00u8,                         // end of strings
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, // trailing bytes belonging to next struct
+    ]
+    let pair: (RawStructureView, u64) = RawStructureView.parse_prefix(raw_struct)?
+    let st: RawStructureView = pair.0
+    assert pair.1 == 10u64
+    assert st.struct_type() == 11u8
+    assert st.length() == 6u8
+    assert st.handle() == 0x1234u16
+    assert st.formatted_bytes().len() == 6u64
+    assert st.raw_bytes().len() == 10u64
+    assert st.field_u8(4u64) == .Some(1u8)
+    assert st.field_u8(5u64) == .Some(0xABu8)
+    assert st.field_u8(6u64) is .None
+    assert st.field_u16(4u64) == .Some(0xAB01u16)
+    assert st.field_u16(5u64) is .None
+    let .Some(s1) = st.field_string(4u64) else { assert false; return }
+    assert bytes_eq(s1, [0x4Fu8, 0x4Bu8])
+    let s1_chk: [u8] = st.field_string_checked(4u64)?
+    assert bytes_eq(s1_chk, [0x4Fu8, 0x4Bu8])
+    let r_oob: Result<u64, SmbiosError> = try { checked_field_str_len(st, 10u64)? }
+    assert r_oob is .Err(.Truncated { needed: 11u64, available: 6u64 })
+}
+
+test "entry_point32_table_clamping_and_iterator_offsets" {
+    let w: SmbiosWriter = SmbiosWriter.new()
+    w.write_oem_strings(0x0001u16, ["Alpha"])?
+    let after_first: u64 = w.byte_len()
+    w.write_oem_strings(0x0002u16, ["Beta"])?
+    w.write_end_of_table(0x007Fu16)
+    let raw: Vec<u8> = w.into_vec()
+
+    let ep32: SmbiosEntryPoint32 = SmbiosEntryPoint32.new(
+        2u8, 7u8, 32u16, after_first.to_u16(), 0x000F_0000u32, 1u16,
+    )
+    let tbl: SmbiosTableView = SmbiosTableView.from_entry_point32(ep32, raw.view_of())
+    assert tbl.raw_bytes().len() == after_first
+    let it: StructureIter = tbl.iter()
+    assert it.offset() == 0u64 && it.emitted_count() == 0u32
+    let .Some(s1) = it.next() else { assert false; return }
+    assert s1.handle() == 0x0001u16
+    assert it.offset() == after_first && it.emitted_count() == 1u32
+    assert it.next() is .None
+}
+
+test "smbios_version_at_least_ordering_boundaries" {
+    let v26: SmbiosVersion = SmbiosVersion.new(2u8, 6u8, 0u8)
+    let v30: SmbiosVersion = SmbiosVersion.new(3u8, 0u8, 0u8)
+    let v37: SmbiosVersion = SmbiosVersion.new(3u8, 7u8, 0u8)
+    assert v26.at_least(2u8, 1u8) && v26.at_least(2u8, 6u8) && !v26.at_least(2u8, 7u8) && !v26.at_least(3u8, 0u8)
+    assert v30.at_least(2u8, 8u8) && v30.at_least(3u8, 0u8) && !v30.at_least(3u8, 1u8)
+    assert v37.at_least(3u8, 6u8) && v37.at_least(3u8, 7u8) && !v37.at_least(3u8, 8u8)
+}
+
+test "checksum_helpers_and_read_le_bounds" {
+    let buf: [u8; 4] = [0x10u8, 0x20u8, 0x30u8, 0x00u8]
+    buf[3u64] = compute_checksum_byte(buf, 3u64)
+    assert buf[3u64] == 0xA0u8
+    assert verify_checksum(buf)
+    assert read_u16_le(buf, 0u64) == .Some(0x2010u16)
+    assert read_u16_le(buf, 3u64) is .None
+    assert read_u32_le(buf, 0u64) == .Some(0xA030_2010u32)
+    assert read_u32_le(buf, 1u64) is .None
+    assert read_u64_le(buf, 0u64) is .None
+}

@@ -1,0 +1,1805 @@
+/// Typed zero-allocation `@derive(Copy)` views for DMTF SMBIOS (DSP0134)
+/// structures (Types 0, 1, 2, 3, 4, 7, 9, 11, 16, 17, 19, 22, 32, 38, 41, 43,
+/// 126, and 127), SMBIOS 2.6+ mixed-endian RFC 4122 `SystemUuid` formatter,
+/// unified `TypedStructureView` dispatch, and zero-alloc `scan_smbios_summary`.
+namespace smbios_dmi
+
+// ---------------------------------------------------------------------------
+// Shared Domain Enumerations (`@derive(Copy, Eq, Show)`)
+// ---------------------------------------------------------------------------
+
+/// Decoded BIOS ROM size (Type 0 offsets `0x09` and `0x18`).
+@derive(Copy, Eq, Show)
+pub enum BiosRomSize {
+    /// Standard size in kilobytes: `64 * (raw + 1)` KiB (up to 16 MiB).
+    Kilobytes(u32)
+    /// Extended BIOS ROM size in megabytes (bits 15:14 == `00b`).
+    Megabytes(u32)
+    /// Extended BIOS ROM size in gigabytes (bits 15:14 == `01b`).
+    Gigabytes(u32)
+    /// Byte `0x09` was `0xFF`; actual size is in Extended BIOS ROM Size (`0x18`).
+    SeeExtendedRomSize
+    /// Reserved unit bits in Extended BIOS ROM Size (`0x18`).
+    Reserved(u16)
+}
+
+/// Decoded System UUID presence state (Type 1 offset `0x08..0x18`).
+@derive(Copy, Eq, Show)
+pub enum SystemUuidKind {
+    /// All 16 bytes are `0x00`: ID is not currently present, but can be set.
+    NotPresentSettable
+    /// All 16 bytes are `0xFF`: ID is not present in the system.
+    NotPresent
+    /// Valid 16-byte system UUID.
+    Present(SystemUuid)
+}
+
+/// Decoded Memory Device Type (Type 17 offset `0x12`, DSP0134 Table 78).
+@derive(Copy, Eq, Show)
+pub enum MemoryType {
+    Other
+    Unknown
+    Dram
+    Edram
+    Vram
+    Sram
+    Ram
+    Rom
+    Flash
+    Eeprom
+    Feprom
+    Eprom
+    Cdram
+    ThreeDram
+    Sdram
+    Sgram
+    Rdram
+    Ddr
+    Ddr2
+    Ddr2Fbdimm
+    Ddr3
+    Fbd2
+    Ddr4
+    Lpddr
+    Lpddr2
+    Lpddr3
+    Lpddr4
+    LogicalNonVolatile
+    Hbm
+    Hbm2
+    Ddr5
+    Lpddr5
+    Hbm3
+    Mrdimm
+    OtherCode(u8)
+}
+
+/// Decode a raw Type 17 `memory_type` byte into `MemoryType`.
+pub fn MemoryType.from_u8(raw: u8) -> MemoryType {
+    match raw {
+        0x01u8 => .Other,
+        0x02u8 => .Unknown,
+        0x03u8 => .Dram,
+        0x04u8 => .Edram,
+        0x05u8 => .Vram,
+        0x06u8 => .Sram,
+        0x07u8 => .Ram,
+        0x08u8 => .Rom,
+        0x09u8 => .Flash,
+        0x0Au8 => .Eeprom,
+        0x0Bu8 => .Feprom,
+        0x0Cu8 => .Eprom,
+        0x0Du8 => .Cdram,
+        0x0Eu8 => .ThreeDram,
+        0x0Fu8 => .Sdram,
+        0x10u8 => .Sgram,
+        0x11u8 => .Rdram,
+        0x12u8 => .Ddr,
+        0x13u8 => .Ddr2,
+        0x14u8 => .Ddr2Fbdimm,
+        0x18u8 => .Ddr3,
+        0x19u8 => .Fbd2,
+        0x1Au8 => .Ddr4,
+        0x1Bu8 => .Lpddr,
+        0x1Cu8 => .Lpddr2,
+        0x1Du8 => .Lpddr3,
+        0x1Eu8 => .Lpddr4,
+        0x1Fu8 => .LogicalNonVolatile,
+        0x20u8 => .Hbm,
+        0x21u8 => .Hbm2,
+        0x22u8 => .Ddr5,
+        0x23u8 => .Lpddr5,
+        0x24u8 => .Hbm3,
+        0x25u8 => .Mrdimm,
+        other => .OtherCode(other),
+    }
+}
+
+/// Decoded System Wake-up Type (Type 1 offset `0x18`).
+@derive(Copy, Eq, Show)
+pub enum SystemWakeUpType {
+    Reserved
+    Other
+    Unknown
+    ApmTimer
+    ModemRing
+    LanRemote
+    PowerSwitch
+    PciPme
+    AcPowerRestored
+    OtherCode(u8)
+}
+
+/// Decode a raw Type 1 `wake_up_type` byte into `SystemWakeUpType`.
+pub fn SystemWakeUpType.from_u8(raw: u8) -> SystemWakeUpType {
+    match raw {
+        0x00u8 => .Reserved,
+        0x01u8 => .Other,
+        0x02u8 => .Unknown,
+        0x03u8 => .ApmTimer,
+        0x04u8 => .ModemRing,
+        0x05u8 => .LanRemote,
+        0x06u8 => .PowerSwitch,
+        0x07u8 => .PciPme,
+        0x08u8 => .AcPowerRestored,
+        other => .OtherCode(other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hex Formatting Helper (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn hex_lower_nibble(n: u8) -> u8 {
+    let lo: u8 = n & 0x0Fu8
+    if lo < 10u8 { 0x30u8 + lo } else { 0x61u8 + (lo - 10u8) }
+}
+
+@inline(always)
+priv fn write_hex_byte(mut dst: [u8], pos: u64, b: u8) {
+    dst[pos] = hex_lower_nibble(b >> 4u8)
+    dst[pos + 1u64] = hex_lower_nibble(b)
+}
+
+// ---------------------------------------------------------------------------
+// System UUID (Type 1, SMBIOS 2.6+ Mixed-Endian RFC 4122)
+// ---------------------------------------------------------------------------
+
+/// 16-byte SMBIOS System UUID supporting SMBIOS 2.6+ mixed-endian RFC 4122
+/// formatting (`time_low`, `time_mid`, `time_hi_and_version` little-endian;
+/// `clock_seq` and `node` network byte order).
+@derive(Copy, Eq, Show)
+pub struct SystemUuid {
+    pub bytes: [u8; 16],
+}
+
+/// Construct a `SystemUuid` from a 16-byte slice.
+pub fn SystemUuid.from_slice(raw: [u8]) -> SystemUuid fails { SmbiosError } {
+    if raw.len() < 16u64 {
+        fail .Truncated { needed: 16u64, available: raw.len() }
+    }
+    SystemUuid {
+        bytes: [
+            raw[0u64], raw[1u64], raw[2u64], raw[3u64],
+            raw[4u64], raw[5u64], raw[6u64], raw[7u64],
+            raw[8u64], raw[9u64], raw[10u64], raw[11u64],
+            raw[12u64], raw[13u64], raw[14u64], raw[15u64],
+        ],
+    }
+}
+
+/// Returns `true` if all 16 bytes are `0x00` (not present, settable).
+pub fn SystemUuid.is_all_zeros(me: SystemUuid) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if me.bytes[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` if all 16 bytes are `0xFF` (not present).
+pub fn SystemUuid.is_all_ones(me: SystemUuid) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if me.bytes[i] != 0xFFu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Classify this UUID per DSP0134 Table 10.
+pub fn SystemUuid.kind(me: SystemUuid) -> SystemUuidKind {
+    if me.is_all_zeros() {
+        .NotPresentSettable
+    } else if me.is_all_ones() {
+        .NotPresent
+    } else {
+        .Present(me)
+    }
+}
+
+/// Low field of the timestamp (`bytes[0..4]` little-endian).
+@inline(always)
+pub fn SystemUuid.time_low(me: SystemUuid) -> u32 {
+    std.bytes.load_u32_le(me.bytes, 0u64)
+}
+
+/// Middle field of the timestamp (`bytes[4..6]` little-endian).
+@inline(always)
+pub fn SystemUuid.time_mid(me: SystemUuid) -> u16 {
+    std.bytes.load_u16_le(me.bytes, 4u64)
+}
+
+/// High field of the timestamp multiplexed with version (`bytes[6..8]` little-endian).
+@inline(always)
+pub fn SystemUuid.time_hi_and_version(me: SystemUuid) -> u16 {
+    std.bytes.load_u16_le(me.bytes, 6u64)
+}
+
+/// High byte of the clock sequence (`bytes[8]`).
+@inline(always)
+pub fn SystemUuid.clock_seq_hi_and_reserved(me: SystemUuid) -> u8 {
+    me.bytes[8u64]
+}
+
+/// Low byte of the clock sequence (`bytes[9]`).
+@inline(always)
+pub fn SystemUuid.clock_seq_low(me: SystemUuid) -> u8 {
+    me.bytes[9u64]
+}
+
+/// 6-byte node identifier (`bytes[10..16]`).
+@inline(always)
+pub fn SystemUuid.node(me: SystemUuid) -> [u8; 6] {
+    [
+        me.bytes[10u64], me.bytes[11u64], me.bytes[12u64],
+        me.bytes[13u64], me.bytes[14u64], me.bytes[15u64],
+    ]
+}
+
+/// Internal helper writing all 36 lowercase RFC 4122 ASCII bytes into `dst` (caller ensures `dst.len() >= 36`).
+priv fn write_uuid_unchecked(u: SystemUuid, mut dst: [u8]) {
+    // time_low (4 bytes little-endian -> reverse byte order in hex)
+    write_hex_byte(mut dst, 0u64, u.bytes[3u64])
+    write_hex_byte(mut dst, 2u64, u.bytes[2u64])
+    write_hex_byte(mut dst, 4u64, u.bytes[1u64])
+    write_hex_byte(mut dst, 6u64, u.bytes[0u64])
+    dst[8u64] = 0x2Du8 // '-'
+    // time_mid (2 bytes little-endian)
+    write_hex_byte(mut dst, 9u64, u.bytes[5u64])
+    write_hex_byte(mut dst, 11u64, u.bytes[4u64])
+    dst[13u64] = 0x2Du8 // '-'
+    // time_hi_and_version (2 bytes little-endian)
+    write_hex_byte(mut dst, 14u64, u.bytes[7u64])
+    write_hex_byte(mut dst, 16u64, u.bytes[6u64])
+    dst[18u64] = 0x2Du8 // '-'
+    // clock_seq (2 bytes network order)
+    write_hex_byte(mut dst, 19u64, u.bytes[8u64])
+    write_hex_byte(mut dst, 21u64, u.bytes[9u64])
+    dst[23u64] = 0x2Du8 // '-'
+    // node (6 bytes network order)
+    write_hex_byte(mut dst, 24u64, u.bytes[10u64])
+    write_hex_byte(mut dst, 26u64, u.bytes[11u64])
+    write_hex_byte(mut dst, 28u64, u.bytes[12u64])
+    write_hex_byte(mut dst, 30u64, u.bytes[13u64])
+    write_hex_byte(mut dst, 32u64, u.bytes[14u64])
+    write_hex_byte(mut dst, 34u64, u.bytes[15u64])
+}
+
+/// Format this UUID in lowercase SMBIOS 2.6+ mixed-endian RFC 4122 form
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, 36 ASCII bytes) directly into `dst`.
+/// Zero heap allocations. Returns `36u64`.
+pub fn SystemUuid.format_uuid_into(me: SystemUuid, mut dst: [u8]) -> u64 fails { SmbiosError } {
+    if dst.len() < SMBIOS_UUID_STR_LEN {
+        fail .BufferTooSmall { needed: SMBIOS_UUID_STR_LEN, available: dst.len() }
+    }
+    write_uuid_unchecked(me, mut dst)
+    SMBIOS_UUID_STR_LEN
+}
+
+/// Format this UUID into a stack `[u8; 36]` ASCII buffer with zero heap allocations.
+pub fn SystemUuid.format_uuid_array(me: SystemUuid) -> [u8; 36] {
+    let out: [u8; 36] = [0u8; 36]
+    write_uuid_unchecked(me, mut out)
+    out
+}
+
+/// Format this UUID as an owned `str`.
+pub fn SystemUuid.to_uuid_str(me: SystemUuid) -> str {
+    let arr: [u8; 36] = me.format_uuid_array()
+    std.bytes.to_str(arr) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Type 0 — BIOS Information (`BiosInfoView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 0 (BIOS Information).
+@derive(Copy)
+pub struct BiosInfoView {
+    pub raw: RawStructureView,
+}
+
+/// Validate `raw.struct_type() == 0` and construct a `BiosInfoView`.
+pub fn BiosInfoView.from_raw(raw: RawStructureView) -> BiosInfoView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_BIOS_INFO {
+        fail .TypeMismatch { expected: TYPE_BIOS_INFO, actual: raw.header.struct_type }
+    }
+    BiosInfoView { raw }
+}
+
+@inline(always)
+pub fn BiosInfoView.header(me: BiosInfoView) -> SmbiosHeader { me.raw.header }
+
+/// BIOS vendor string (offset `0x04`).
+@inline(always)
+pub fn BiosInfoView.vendor(me: BiosInfoView) -> Option<[u8]> { me.raw.field_string(0x04u64) }
+
+/// BIOS version string (offset `0x05`).
+@inline(always)
+pub fn BiosInfoView.version(me: BiosInfoView) -> Option<[u8]> { me.raw.field_string(0x05u64) }
+
+/// BIOS starting address segment (offset `0x06`).
+@inline(always)
+pub fn BiosInfoView.starting_address_segment(me: BiosInfoView) -> Option<u16> { me.raw.field_u16(0x06u64) }
+
+/// BIOS release date string `mm/dd/yyyy` (offset `0x08`).
+@inline(always)
+pub fn BiosInfoView.release_date(me: BiosInfoView) -> Option<[u8]> { me.raw.field_string(0x08u64) }
+
+/// Raw BIOS ROM size byte `n` at offset `0x09` (`64 KiB * (n + 1)`, or `0xFF` -> see `extended_rom_size`).
+@inline(always)
+pub fn BiosInfoView.rom_size_raw(me: BiosInfoView) -> Option<u8> { me.raw.field_u8(0x09u64) }
+
+/// Decoded BIOS ROM size from offset `0x09`.
+pub fn BiosInfoView.rom_size(me: BiosInfoView) -> Option<BiosRomSize> {
+    let .Some(b) = me.rom_size_raw() else { return .None }
+    if b == 0xFFu8 {
+        .Some(.SeeExtendedRomSize)
+    } else {
+        .Some(.Kilobytes(64u32 * (b.to_u32() + 1u32)))
+    }
+}
+
+/// Low 32 bits of BIOS Characteristics at offset `0x0A` (standard flags).
+@inline(always)
+pub fn BiosInfoView.characteristics_low(me: BiosInfoView) -> Option<u32> { me.raw.field_u32(0x0Au64) }
+
+/// Full 64-bit BIOS Characteristics bitfield at offset `0x0A`.
+@inline(always)
+pub fn BiosInfoView.characteristics(me: BiosInfoView) -> Option<u64> { me.raw.field_u64(0x0Au64) }
+
+/// Characteristics Extension Byte 1 at offset `0x12` (ACPI, USB legacy, etc.).
+@inline(always)
+pub fn BiosInfoView.characteristics_ext1(me: BiosInfoView) -> Option<u8> { me.raw.field_u8(0x12u64) }
+
+/// Characteristics Extension Byte 2 at offset `0x13` (UEFI bit 3, VM bit 4).
+@inline(always)
+pub fn BiosInfoView.characteristics_ext2(me: BiosInfoView) -> Option<u8> { me.raw.field_u8(0x13u64) }
+
+/// System BIOS Major Release at offset `0x14`.
+@inline(always)
+pub fn BiosInfoView.major_release(me: BiosInfoView) -> Option<u8> { me.raw.field_u8(0x14u64) }
+
+/// System BIOS Minor Release at offset `0x15`.
+@inline(always)
+pub fn BiosInfoView.minor_release(me: BiosInfoView) -> Option<u8> { me.raw.field_u8(0x15u64) }
+
+/// Embedded Controller Firmware Major Release at offset `0x16`.
+@inline(always)
+pub fn BiosInfoView.ec_major_release(me: BiosInfoView) -> Option<u8> { me.raw.field_u8(0x16u64) }
+
+/// Embedded Controller Firmware Minor Release at offset `0x17`.
+@inline(always)
+pub fn BiosInfoView.ec_minor_release(me: BiosInfoView) -> Option<u8> { me.raw.field_u8(0x17u64) }
+
+/// Raw Extended BIOS ROM Size word at offset `0x18` (SMBIOS 3.1+).
+@inline(always)
+pub fn BiosInfoView.extended_rom_size_raw(me: BiosInfoView) -> Option<u16> { me.raw.field_u16(0x18u64) }
+
+/// Decoded Extended BIOS ROM Size at offset `0x18`.
+pub fn BiosInfoView.extended_rom_size(me: BiosInfoView) -> Option<BiosRomSize> {
+    let .Some(w) = me.extended_rom_size_raw() else { return .None }
+    let unit: u16 = w >> 14u16
+    let val: u32 = (w & 0x3FFFu16).to_u32()
+    if unit == 0u16 {
+        .Some(.Megabytes(val))
+    } else if unit == 1u16 {
+        .Some(.Gigabytes(val))
+    } else {
+        .Some(.Reserved(w))
+    }
+}
+
+/// Effective BIOS ROM size in bytes, automatically following `0xFF -> extended_rom_size`.
+pub fn BiosInfoView.effective_rom_size_bytes(me: BiosInfoView) -> Option<u64> {
+    let .Some(sz) = me.rom_size() else { return .None }
+    match sz {
+        .Kilobytes(kb) => .Some(kb.to_u64() * 1024u64),
+        .SeeExtendedRomSize => {
+            let .Some(ext) = me.extended_rom_size() else { return .None }
+            match ext {
+                .Megabytes(mb) => .Some(mb.to_u64() * 1_048_576u64),
+                .Gigabytes(gb) => .Some(gb.to_u64() * 1_073_741_824u64),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Returns `true` if UEFI Specification is supported (ext2 bit 3).
+pub fn BiosInfoView.is_uefi_supported(me: BiosInfoView) -> bool {
+    match me.characteristics_ext2() {
+        .Some(b) => (b & 0x08u8) != 0u8,
+        .None => false,
+    }
+}
+
+/// Returns `true` if SMBIOS reports a virtual machine (ext2 bit 4).
+pub fn BiosInfoView.is_virtual_machine(me: BiosInfoView) -> bool {
+    match me.characteristics_ext2() {
+        .Some(b) => (b & 0x10u8) != 0u8,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type 1 — System Information (`SystemInfoView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 1 (System Information).
+@derive(Copy)
+pub struct SystemInfoView {
+    pub raw: RawStructureView,
+}
+
+/// Validate `raw.struct_type() == 1` and construct a `SystemInfoView`.
+pub fn SystemInfoView.from_raw(raw: RawStructureView) -> SystemInfoView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_SYSTEM_INFO {
+        fail .TypeMismatch { expected: TYPE_SYSTEM_INFO, actual: raw.header.struct_type }
+    }
+    SystemInfoView { raw }
+}
+
+@inline(always)
+pub fn SystemInfoView.header(me: SystemInfoView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn SystemInfoView.manufacturer(me: SystemInfoView) -> Option<[u8]> { me.raw.field_string(0x04u64) }
+
+@inline(always)
+pub fn SystemInfoView.product_name(me: SystemInfoView) -> Option<[u8]> { me.raw.field_string(0x05u64) }
+
+@inline(always)
+pub fn SystemInfoView.version(me: SystemInfoView) -> Option<[u8]> { me.raw.field_string(0x06u64) }
+
+@inline(always)
+pub fn SystemInfoView.serial_number(me: SystemInfoView) -> Option<[u8]> { me.raw.field_string(0x07u64) }
+
+/// Borrow the 16 raw UUID bytes at offset `0x08..0x18`.
+@inline(always)
+pub fn SystemInfoView.uuid_bytes(me: SystemInfoView) -> Option<[u8]> { me.raw.field_slice(0x08u64, 0x18u64) }
+
+/// Copy the 16-byte `SystemUuid` from offset `0x08..0x18`. Zero heap allocations.
+pub fn SystemInfoView.uuid(me: SystemInfoView) -> Option<SystemUuid> {
+    let .Some(s) = me.uuid_bytes() else { return .None }
+    .Some(SystemUuid {
+        bytes: [
+            s[0u64], s[1u64], s[2u64], s[3u64],
+            s[4u64], s[5u64], s[6u64], s[7u64],
+            s[8u64], s[9u64], s[10u64], s[11u64],
+            s[12u64], s[13u64], s[14u64], s[15u64],
+        ],
+    })
+}
+
+/// Classify the 16-byte system UUID (`NotPresentSettable`, `NotPresent`, or `Present`).
+pub fn SystemInfoView.uuid_kind(me: SystemInfoView) -> Option<SystemUuidKind> {
+    let .Some(u) = me.uuid() else { return .None }
+    .Some(u.kind())
+}
+
+/// Raw Wake-up Type byte at offset `0x18`.
+@inline(always)
+pub fn SystemInfoView.wake_up_type(me: SystemInfoView) -> Option<u8> { me.raw.field_u8(0x18u64) }
+
+/// Decoded `SystemWakeUpType` enum at offset `0x18`.
+pub fn SystemInfoView.wake_up_type_enum(me: SystemInfoView) -> Option<SystemWakeUpType> {
+    let .Some(b) = me.wake_up_type() else { return .None }
+    .Some(SystemWakeUpType.from_u8(b))
+}
+
+@inline(always)
+pub fn SystemInfoView.sku_number(me: SystemInfoView) -> Option<[u8]> { me.raw.field_string(0x19u64) }
+
+@inline(always)
+pub fn SystemInfoView.family(me: SystemInfoView) -> Option<[u8]> { me.raw.field_string(0x1Au64) }
+
+// ---------------------------------------------------------------------------
+// Type 2 — Baseboard (or Module) Information (`BaseboardInfoView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 2 (Baseboard Information).
+@derive(Copy)
+pub struct BaseboardInfoView {
+    pub raw: RawStructureView,
+}
+
+pub fn BaseboardInfoView.from_raw(raw: RawStructureView) -> BaseboardInfoView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_BASEBOARD_INFO {
+        fail .TypeMismatch { expected: TYPE_BASEBOARD_INFO, actual: raw.header.struct_type }
+    }
+    BaseboardInfoView { raw }
+}
+
+@inline(always)
+pub fn BaseboardInfoView.header(me: BaseboardInfoView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn BaseboardInfoView.manufacturer(me: BaseboardInfoView) -> Option<[u8]> { me.raw.field_string(0x04u64) }
+
+@inline(always)
+pub fn BaseboardInfoView.product(me: BaseboardInfoView) -> Option<[u8]> { me.raw.field_string(0x05u64) }
+
+@inline(always)
+pub fn BaseboardInfoView.version(me: BaseboardInfoView) -> Option<[u8]> { me.raw.field_string(0x06u64) }
+
+@inline(always)
+pub fn BaseboardInfoView.serial_number(me: BaseboardInfoView) -> Option<[u8]> { me.raw.field_string(0x07u64) }
+
+@inline(always)
+pub fn BaseboardInfoView.asset_tag(me: BaseboardInfoView) -> Option<[u8]> { me.raw.field_string(0x08u64) }
+
+@inline(always)
+pub fn BaseboardInfoView.feature_flags(me: BaseboardInfoView) -> Option<u8> { me.raw.field_u8(0x09u64) }
+
+@inline(always)
+pub fn BaseboardInfoView.location_in_chassis(me: BaseboardInfoView) -> Option<[u8]> { me.raw.field_string(0x0Au64) }
+
+@inline(always)
+pub fn BaseboardInfoView.chassis_handle(me: BaseboardInfoView) -> Option<u16> { me.raw.field_u16(0x0Bu64) }
+
+@inline(always)
+pub fn BaseboardInfoView.board_type(me: BaseboardInfoView) -> Option<u8> { me.raw.field_u8(0x0Du64) }
+
+@inline(always)
+pub fn BaseboardInfoView.contained_object_handle_count(me: BaseboardInfoView) -> Option<u8> { me.raw.field_u8(0x0Eu64) }
+
+/// Read the `idx`-th contained object handle (0-based, starting at offset `0x0F`).
+pub fn BaseboardInfoView.contained_object_handle(me: BaseboardInfoView, idx: u8) -> Option<u16> {
+    let .Some(count) = me.contained_object_handle_count() else { return .None }
+    if idx >= count {
+        return .None
+    }
+    me.raw.field_u16(0x0Fu64 + idx.to_u64() * 2u64)
+}
+
+// ---------------------------------------------------------------------------
+// Type 3 — System Enclosure or Chassis (`ChassisInfoView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 3 (System Enclosure or Chassis).
+@derive(Copy)
+pub struct ChassisInfoView {
+    pub raw: RawStructureView,
+}
+
+pub fn ChassisInfoView.from_raw(raw: RawStructureView) -> ChassisInfoView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_CHASSIS_INFO {
+        fail .TypeMismatch { expected: TYPE_CHASSIS_INFO, actual: raw.header.struct_type }
+    }
+    ChassisInfoView { raw }
+}
+
+@inline(always)
+pub fn ChassisInfoView.header(me: ChassisInfoView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn ChassisInfoView.manufacturer(me: ChassisInfoView) -> Option<[u8]> { me.raw.field_string(0x04u64) }
+
+/// Raw chassis type byte at offset `0x05` (bit 7 = lock present, bits 6:0 = type enum).
+@inline(always)
+pub fn ChassisInfoView.chassis_type_raw(me: ChassisInfoView) -> Option<u8> { me.raw.field_u8(0x05u64) }
+
+/// Chassis enumeration code (bits 6:0 of offset `0x05`).
+pub fn ChassisInfoView.chassis_type(me: ChassisInfoView) -> Option<u8> {
+    let .Some(b) = me.chassis_type_raw() else { return .None }
+    .Some(b & 0x7Fu8)
+}
+
+/// Whether a chassis lock is present (bit 7 of offset `0x05`).
+pub fn ChassisInfoView.lock_present(me: ChassisInfoView) -> Option<bool> {
+    let .Some(b) = me.chassis_type_raw() else { return .None }
+    .Some((b & 0x80u8) != 0u8)
+}
+
+@inline(always)
+pub fn ChassisInfoView.version(me: ChassisInfoView) -> Option<[u8]> { me.raw.field_string(0x06u64) }
+
+@inline(always)
+pub fn ChassisInfoView.serial_number(me: ChassisInfoView) -> Option<[u8]> { me.raw.field_string(0x07u64) }
+
+@inline(always)
+pub fn ChassisInfoView.asset_tag(me: ChassisInfoView) -> Option<[u8]> { me.raw.field_string(0x08u64) }
+
+@inline(always)
+pub fn ChassisInfoView.bootup_state(me: ChassisInfoView) -> Option<u8> { me.raw.field_u8(0x09u64) }
+
+@inline(always)
+pub fn ChassisInfoView.power_supply_state(me: ChassisInfoView) -> Option<u8> { me.raw.field_u8(0x0Au64) }
+
+@inline(always)
+pub fn ChassisInfoView.thermal_state(me: ChassisInfoView) -> Option<u8> { me.raw.field_u8(0x0Bu64) }
+
+@inline(always)
+pub fn ChassisInfoView.security_status(me: ChassisInfoView) -> Option<u8> { me.raw.field_u8(0x0Cu64) }
+
+@inline(always)
+pub fn ChassisInfoView.oem_defined(me: ChassisInfoView) -> Option<u32> { me.raw.field_u32(0x0Du64) }
+
+@inline(always)
+pub fn ChassisInfoView.height(me: ChassisInfoView) -> Option<u8> { me.raw.field_u8(0x11u64) }
+
+@inline(always)
+pub fn ChassisInfoView.power_cords(me: ChassisInfoView) -> Option<u8> { me.raw.field_u8(0x12u64) }
+
+@inline(always)
+pub fn ChassisInfoView.contained_element_count(me: ChassisInfoView) -> Option<u8> { me.raw.field_u8(0x13u64) }
+
+@inline(always)
+pub fn ChassisInfoView.contained_element_record_length(me: ChassisInfoView) -> Option<u8> { me.raw.field_u8(0x14u64) }
+
+/// Chassis SKU string located at `0x15 + contained_element_count * contained_element_record_length`.
+pub fn ChassisInfoView.sku_number(me: ChassisInfoView) -> Option<[u8]> {
+    let .Some(n) = me.contained_element_count() else { return .None }
+    let .Some(m) = me.contained_element_record_length() else { return .None }
+    let off: u64 = 0x15u64 + n.to_u64() * m.to_u64()
+    me.raw.field_string(off)
+}
+
+// ---------------------------------------------------------------------------
+// Type 4 — Processor Information (`ProcessorInfoView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 4 (Processor Information).
+@derive(Copy)
+pub struct ProcessorInfoView {
+    pub raw: RawStructureView,
+}
+
+pub fn ProcessorInfoView.from_raw(raw: RawStructureView) -> ProcessorInfoView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_PROCESSOR_INFO {
+        fail .TypeMismatch { expected: TYPE_PROCESSOR_INFO, actual: raw.header.struct_type }
+    }
+    ProcessorInfoView { raw }
+}
+
+@inline(always)
+pub fn ProcessorInfoView.header(me: ProcessorInfoView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn ProcessorInfoView.socket_designation(me: ProcessorInfoView) -> Option<[u8]> { me.raw.field_string(0x04u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.processor_type(me: ProcessorInfoView) -> Option<u8> { me.raw.field_u8(0x05u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.family(me: ProcessorInfoView) -> Option<u8> { me.raw.field_u8(0x06u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.manufacturer(me: ProcessorInfoView) -> Option<[u8]> { me.raw.field_string(0x07u64) }
+
+/// 8-byte raw Processor ID field (offset `0x08..0x10`) loaded as Little-Endian `u64`.
+@inline(always)
+pub fn ProcessorInfoView.processor_id(me: ProcessorInfoView) -> Option<u64> { me.raw.field_u64(0x08u64) }
+
+/// Borrow the 8 raw Processor ID bytes at offset `0x08..0x10`.
+@inline(always)
+pub fn ProcessorInfoView.processor_id_bytes(me: ProcessorInfoView) -> Option<[u8]> { me.raw.field_slice(0x08u64, 0x10u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.version(me: ProcessorInfoView) -> Option<[u8]> { me.raw.field_string(0x10u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.voltage(me: ProcessorInfoView) -> Option<u8> { me.raw.field_u8(0x11u64) }
+
+/// If bit 7 of `voltage` is set, returns the current voltage in tenths of a volt (e.g. `12` = 1.2 V).
+pub fn ProcessorInfoView.voltage_tenths_v(me: ProcessorInfoView) -> Option<u8> {
+    let .Some(v) = me.voltage() else { return .None }
+    if (v & 0x80u8) != 0u8 {
+        .Some(v & 0x7Fu8)
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+pub fn ProcessorInfoView.external_clock(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x12u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.max_speed(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x14u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.current_speed(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x16u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.status(me: ProcessorInfoView) -> Option<u8> { me.raw.field_u8(0x18u64) }
+
+/// Returns `true` if CPU Socket Populated bit (bit 6 of `status`) is set.
+pub fn ProcessorInfoView.is_socket_populated(me: ProcessorInfoView) -> bool {
+    match me.status() {
+        .Some(s) => (s & 0x40u8) != 0u8,
+        .None => false,
+    }
+}
+
+@inline(always)
+pub fn ProcessorInfoView.upgrade(me: ProcessorInfoView) -> Option<u8> { me.raw.field_u8(0x19u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.l1_cache_handle(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x1Au64) }
+
+@inline(always)
+pub fn ProcessorInfoView.l2_cache_handle(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x1Cu64) }
+
+@inline(always)
+pub fn ProcessorInfoView.l3_cache_handle(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x1Eu64) }
+
+@inline(always)
+pub fn ProcessorInfoView.serial_number(me: ProcessorInfoView) -> Option<[u8]> { me.raw.field_string(0x20u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.asset_tag(me: ProcessorInfoView) -> Option<[u8]> { me.raw.field_string(0x21u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.part_number(me: ProcessorInfoView) -> Option<[u8]> { me.raw.field_string(0x22u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.core_count(me: ProcessorInfoView) -> Option<u8> { me.raw.field_u8(0x23u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.core_enabled(me: ProcessorInfoView) -> Option<u8> { me.raw.field_u8(0x24u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.thread_count(me: ProcessorInfoView) -> Option<u8> { me.raw.field_u8(0x25u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.characteristics(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x26u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.family2(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x28u64) }
+
+@inline(always)
+pub fn ProcessorInfoView.core_count2(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x2Au64) }
+
+@inline(always)
+pub fn ProcessorInfoView.core_enabled2(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x2Cu64) }
+
+@inline(always)
+pub fn ProcessorInfoView.thread_count2(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x2Eu64) }
+
+@inline(always)
+pub fn ProcessorInfoView.thread_enabled(me: ProcessorInfoView) -> Option<u16> { me.raw.field_u16(0x30u64) }
+
+/// Effective processor family, resolving `0xFE` via `family2` (SMBIOS 2.6+).
+pub fn ProcessorInfoView.effective_family(me: ProcessorInfoView) -> Option<u16> {
+    let .Some(f) = me.family() else { return .None }
+    if f == 0xFEu8 {
+        me.family2()
+    } else {
+        .Some(f.to_u16())
+    }
+}
+
+/// Effective core count, resolving `core_count == 0xFF` via `core_count2` (SMBIOS 3.0+).
+pub fn ProcessorInfoView.effective_core_count(me: ProcessorInfoView) -> Option<u16> {
+    let .Some(c) = me.core_count() else { return .None }
+    if c == 0xFFu8 {
+        let .Some(c2) = me.core_count2() else { return .None }
+        if c2 == 0xFFFFu16 { .None } else { .Some(c2) }
+    } else {
+        .Some(c.to_u16())
+    }
+}
+
+/// Effective enabled core count, resolving `core_enabled == 0xFF` via `core_enabled2`.
+pub fn ProcessorInfoView.effective_core_enabled(me: ProcessorInfoView) -> Option<u16> {
+    let .Some(c) = me.core_enabled() else { return .None }
+    if c == 0xFFu8 {
+        let .Some(c2) = me.core_enabled2() else { return .None }
+        if c2 == 0xFFFFu16 { .None } else { .Some(c2) }
+    } else {
+        .Some(c.to_u16())
+    }
+}
+
+/// Effective thread count, resolving `thread_count == 0xFF` via `thread_count2` (SMBIOS 3.0+).
+pub fn ProcessorInfoView.effective_thread_count(me: ProcessorInfoView) -> Option<u16> {
+    let .Some(t) = me.thread_count() else { return .None }
+    if t == 0xFFu8 {
+        let .Some(t2) = me.thread_count2() else { return .None }
+        if t2 == 0xFFFFu16 { .None } else { .Some(t2) }
+    } else {
+        .Some(t.to_u16())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type 7 — Cache Information (`CacheInfoView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 7 (Cache Information).
+@derive(Copy)
+pub struct CacheInfoView {
+    pub raw: RawStructureView,
+}
+
+pub fn CacheInfoView.from_raw(raw: RawStructureView) -> CacheInfoView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_CACHE_INFO {
+        fail .TypeMismatch { expected: TYPE_CACHE_INFO, actual: raw.header.struct_type }
+    }
+    CacheInfoView { raw }
+}
+
+@inline(always)
+pub fn CacheInfoView.header(me: CacheInfoView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn CacheInfoView.socket_designation(me: CacheInfoView) -> Option<[u8]> { me.raw.field_string(0x04u64) }
+
+@inline(always)
+pub fn CacheInfoView.config(me: CacheInfoView) -> Option<u16> { me.raw.field_u16(0x05u64) }
+
+/// 1-based cache level (`1` = L1, `2` = L2, `3` = L3, etc.) from `config` bits 2:0.
+pub fn CacheInfoView.cache_level(me: CacheInfoView) -> Option<u8> {
+    let .Some(c) = me.config() else { return .None }
+    .Some((c & 0x07u16).to_u8() + 1u8)
+}
+
+/// Returns `true` if cache is enabled at boot time (`config` bit 7).
+pub fn CacheInfoView.is_enabled(me: CacheInfoView) -> bool {
+    match me.config() {
+        .Some(c) => (c & 0x0080u16) != 0u16,
+        .None => false,
+    }
+}
+
+@inline(always)
+pub fn CacheInfoView.max_size(me: CacheInfoView) -> Option<u16> { me.raw.field_u16(0x07u64) }
+
+@inline(always)
+pub fn CacheInfoView.installed_size(me: CacheInfoView) -> Option<u16> { me.raw.field_u16(0x09u64) }
+
+@inline(always)
+pub fn CacheInfoView.supported_sram(me: CacheInfoView) -> Option<u16> { me.raw.field_u16(0x0Bu64) }
+
+@inline(always)
+pub fn CacheInfoView.current_sram(me: CacheInfoView) -> Option<u16> { me.raw.field_u16(0x0Du64) }
+
+@inline(always)
+pub fn CacheInfoView.cache_speed(me: CacheInfoView) -> Option<u8> { me.raw.field_u8(0x0Fu64) }
+
+@inline(always)
+pub fn CacheInfoView.error_correction(me: CacheInfoView) -> Option<u8> { me.raw.field_u8(0x10u64) }
+
+@inline(always)
+pub fn CacheInfoView.cache_type(me: CacheInfoView) -> Option<u8> { me.raw.field_u8(0x11u64) }
+
+@inline(always)
+pub fn CacheInfoView.associativity(me: CacheInfoView) -> Option<u8> { me.raw.field_u8(0x12u64) }
+
+@inline(always)
+pub fn CacheInfoView.max_size2(me: CacheInfoView) -> Option<u32> { me.raw.field_u32(0x13u64) }
+
+@inline(always)
+pub fn CacheInfoView.installed_size2(me: CacheInfoView) -> Option<u32> { me.raw.field_u32(0x17u64) }
+
+/// Decode a 16-bit SMBIOS cache size word into KiB (`0xFFFF` returns `.None` -> use size2).
+@inline(always)
+pub fn decode_cache_size16_kb(raw: u16) -> Option<u64> {
+    if raw == 0xFFFFu16 {
+        .None
+    } else if (raw & 0x8000u16) != 0u16 {
+        .Some((raw & 0x7FFFu16).to_u64() * 64u64)
+    } else {
+        .Some(raw.to_u64())
+    }
+}
+
+/// Decode a 32-bit SMBIOS cache size2 dword into KiB (bit 31 = 64 KiB granularity).
+@inline(always)
+pub fn decode_cache_size32_kb(raw: u32) -> u64 {
+    if (raw & 0x8000_0000u32) != 0u32 {
+        (raw & 0x7FFF_FFFFu32).to_u64() * 64u64
+    } else {
+        raw.to_u64()
+    }
+}
+
+/// Effective maximum cache size in KiB, following `0xFFFF -> max_size2`.
+pub fn CacheInfoView.effective_max_size_kb(me: CacheInfoView) -> Option<u64> {
+    let .Some(s1) = me.max_size() else { return .None }
+    match decode_cache_size16_kb(s1) {
+        .Some(kb) => .Some(kb),
+        .None => {
+            let .Some(s2) = me.max_size2() else { return .None }
+            .Some(decode_cache_size32_kb(s2))
+        }
+    }
+}
+
+/// Effective installed cache size in KiB, following `0xFFFF -> installed_size2`.
+pub fn CacheInfoView.effective_installed_size_kb(me: CacheInfoView) -> Option<u64> {
+    let .Some(s1) = me.installed_size() else { return .None }
+    match decode_cache_size16_kb(s1) {
+        .Some(kb) => .Some(kb),
+        .None => {
+            let .Some(s2) = me.installed_size2() else { return .None }
+            .Some(decode_cache_size32_kb(s2))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type 9 — System Slots (`SystemSlotView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 9 (System Slots).
+@derive(Copy)
+pub struct SystemSlotView {
+    pub raw: RawStructureView,
+}
+
+pub fn SystemSlotView.from_raw(raw: RawStructureView) -> SystemSlotView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_SYSTEM_SLOT {
+        fail .TypeMismatch { expected: TYPE_SYSTEM_SLOT, actual: raw.header.struct_type }
+    }
+    SystemSlotView { raw }
+}
+
+@inline(always)
+pub fn SystemSlotView.header(me: SystemSlotView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn SystemSlotView.designation(me: SystemSlotView) -> Option<[u8]> { me.raw.field_string(0x04u64) }
+
+@inline(always)
+pub fn SystemSlotView.slot_type(me: SystemSlotView) -> Option<u8> { me.raw.field_u8(0x05u64) }
+
+@inline(always)
+pub fn SystemSlotView.data_bus_width(me: SystemSlotView) -> Option<u8> { me.raw.field_u8(0x06u64) }
+
+@inline(always)
+pub fn SystemSlotView.current_usage(me: SystemSlotView) -> Option<u8> { me.raw.field_u8(0x07u64) }
+
+@inline(always)
+pub fn SystemSlotView.slot_length(me: SystemSlotView) -> Option<u8> { me.raw.field_u8(0x08u64) }
+
+@inline(always)
+pub fn SystemSlotView.slot_id(me: SystemSlotView) -> Option<u16> { me.raw.field_u16(0x09u64) }
+
+@inline(always)
+pub fn SystemSlotView.slot_id_bytes(me: SystemSlotView) -> Option<[u8]> { me.raw.field_slice(0x09u64, 0x0Bu64) }
+
+@inline(always)
+pub fn SystemSlotView.characteristics1(me: SystemSlotView) -> Option<u8> { me.raw.field_u8(0x0Bu64) }
+
+@inline(always)
+pub fn SystemSlotView.characteristics2(me: SystemSlotView) -> Option<u8> { me.raw.field_u8(0x0Cu64) }
+
+@inline(always)
+pub fn SystemSlotView.segment_group(me: SystemSlotView) -> Option<u16> { me.raw.field_u16(0x0Du64) }
+
+@inline(always)
+pub fn SystemSlotView.bus(me: SystemSlotView) -> Option<u8> { me.raw.field_u8(0x0Fu64) }
+
+@inline(always)
+pub fn SystemSlotView.device_function(me: SystemSlotView) -> Option<u8> { me.raw.field_u8(0x10u64) }
+
+/// PCI Device number (bits 7:3 of `device_function`), or `.None` if `0xFF` (not applicable).
+pub fn SystemSlotView.pci_device(me: SystemSlotView) -> Option<u8> {
+    let .Some(df) = me.device_function() else { return .None }
+    if df == 0xFFu8 { .None } else { .Some(df >> 3u8) }
+}
+
+/// PCI Function number (bits 2:0 of `device_function`), or `.None` if `0xFF` (not applicable).
+pub fn SystemSlotView.pci_function(me: SystemSlotView) -> Option<u8> {
+    let .Some(df) = me.device_function() else { return .None }
+    if df == 0xFFu8 { .None } else { .Some(df & 0x07u8) }
+}
+
+// ---------------------------------------------------------------------------
+// Type 11 — OEM Strings (`OemStringsView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 11 (OEM Strings).
+@derive(Copy)
+pub struct OemStringsView {
+    pub raw: RawStructureView,
+}
+
+pub fn OemStringsView.from_raw(raw: RawStructureView) -> OemStringsView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_OEM_STRINGS {
+        fail .TypeMismatch { expected: TYPE_OEM_STRINGS, actual: raw.header.struct_type }
+    }
+    OemStringsView { raw }
+}
+
+@inline(always)
+pub fn OemStringsView.header(me: OemStringsView) -> SmbiosHeader { me.raw.header }
+
+/// Declared OEM string count at offset `0x04`.
+@inline(always)
+pub fn OemStringsView.count(me: OemStringsView) -> Option<u8> { me.raw.field_u8(0x04u64) }
+
+/// 1-based lookup into this structure's OEM string section (`0` returns `.Some([])`).
+@inline(always)
+pub fn OemStringsView.get_string(me: OemStringsView, index: u8) -> Option<[u8]> {
+    me.raw.strings.get_string(index)
+}
+
+/// Zero-alloc iterator over all OEM strings.
+@inline(always)
+pub fn OemStringsView.iter(me: OemStringsView) -> StringIter {
+    me.raw.strings.iter()
+}
+
+// ---------------------------------------------------------------------------
+// Type 16 — Physical Memory Array (`PhysicalMemoryArrayView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 16 (Physical Memory Array).
+@derive(Copy)
+pub struct PhysicalMemoryArrayView {
+    pub raw: RawStructureView,
+}
+
+pub fn PhysicalMemoryArrayView.from_raw(raw: RawStructureView) -> PhysicalMemoryArrayView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_PHYSICAL_MEMORY_ARRAY {
+        fail .TypeMismatch { expected: TYPE_PHYSICAL_MEMORY_ARRAY, actual: raw.header.struct_type }
+    }
+    PhysicalMemoryArrayView { raw }
+}
+
+@inline(always)
+pub fn PhysicalMemoryArrayView.header(me: PhysicalMemoryArrayView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn PhysicalMemoryArrayView.location(me: PhysicalMemoryArrayView) -> Option<u8> { me.raw.field_u8(0x04u64) }
+
+@inline(always)
+pub fn PhysicalMemoryArrayView.use_kind(me: PhysicalMemoryArrayView) -> Option<u8> { me.raw.field_u8(0x05u64) }
+
+@inline(always)
+pub fn PhysicalMemoryArrayView.error_correction(me: PhysicalMemoryArrayView) -> Option<u8> { me.raw.field_u8(0x06u64) }
+
+/// Maximum capacity in KiB (`0x8000_0000` means see `ext_max_capacity_bytes`).
+@inline(always)
+pub fn PhysicalMemoryArrayView.max_capacity_kb(me: PhysicalMemoryArrayView) -> Option<u32> { me.raw.field_u32(0x07u64) }
+
+@inline(always)
+pub fn PhysicalMemoryArrayView.error_info_handle(me: PhysicalMemoryArrayView) -> Option<u16> { me.raw.field_u16(0x0Bu64) }
+
+@inline(always)
+pub fn PhysicalMemoryArrayView.number_of_devices(me: PhysicalMemoryArrayView) -> Option<u16> { me.raw.field_u16(0x0Du64) }
+
+/// Extended maximum capacity in bytes at offset `0x0F` (valid when `max_capacity_kb == 0x8000_0000`).
+@inline(always)
+pub fn PhysicalMemoryArrayView.ext_max_capacity_bytes(me: PhysicalMemoryArrayView) -> Option<u64> { me.raw.field_u64(0x0Fu64) }
+
+/// Effective maximum capacity in bytes, automatically following `0x8000_0000 -> ext_max_capacity_bytes`.
+pub fn PhysicalMemoryArrayView.effective_max_capacity_bytes(me: PhysicalMemoryArrayView) -> Option<u64> {
+    let .Some(kb) = me.max_capacity_kb() else { return .None }
+    if kb == 0x8000_0000u32 {
+        me.ext_max_capacity_bytes()
+    } else {
+        .Some(kb.to_u64() * 1024u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type 17 — Memory Device (`MemoryDeviceView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 17 (Memory Device).
+@derive(Copy)
+pub struct MemoryDeviceView {
+    pub raw: RawStructureView,
+}
+
+pub fn MemoryDeviceView.from_raw(raw: RawStructureView) -> MemoryDeviceView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_MEMORY_DEVICE {
+        fail .TypeMismatch { expected: TYPE_MEMORY_DEVICE, actual: raw.header.struct_type }
+    }
+    MemoryDeviceView { raw }
+}
+
+@inline(always)
+pub fn MemoryDeviceView.header(me: MemoryDeviceView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn MemoryDeviceView.array_handle(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x04u64) }
+
+@inline(always)
+pub fn MemoryDeviceView.error_info_handle(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x06u64) }
+
+@inline(always)
+pub fn MemoryDeviceView.total_width(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x08u64) }
+
+@inline(always)
+pub fn MemoryDeviceView.data_width(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x0Au64) }
+
+/// Raw 16-bit Size field at offset `0x0C` (`0` = empty, `0xFFFF` = unknown, `0x7FFF` = see `extended_size_mb`, bit 15 = KiB).
+@inline(always)
+pub fn MemoryDeviceView.size_raw(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x0Cu64) }
+
+@inline(always)
+pub fn MemoryDeviceView.form_factor(me: MemoryDeviceView) -> Option<u8> { me.raw.field_u8(0x0Eu64) }
+
+@inline(always)
+pub fn MemoryDeviceView.device_set(me: MemoryDeviceView) -> Option<u8> { me.raw.field_u8(0x0Fu64) }
+
+@inline(always)
+pub fn MemoryDeviceView.device_locator(me: MemoryDeviceView) -> Option<[u8]> { me.raw.field_string(0x10u64) }
+
+@inline(always)
+pub fn MemoryDeviceView.bank_locator(me: MemoryDeviceView) -> Option<[u8]> { me.raw.field_string(0x11u64) }
+
+@inline(always)
+pub fn MemoryDeviceView.memory_type(me: MemoryDeviceView) -> Option<u8> { me.raw.field_u8(0x12u64) }
+
+/// Decoded `MemoryType` enum (`Ddr3`, `Ddr4`, `Ddr5`, `Lpddr5`, `Hbm3`, etc.).
+pub fn MemoryDeviceView.memory_type_enum(me: MemoryDeviceView) -> Option<MemoryType> {
+    let .Some(b) = me.memory_type() else { return .None }
+    .Some(MemoryType.from_u8(b))
+}
+
+@inline(always)
+pub fn MemoryDeviceView.type_detail(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x13u64) }
+
+/// Maximum capable speed in MT/s at offset `0x15` (`0` = unknown, `0xFFFF` = see `extended_speed_mts`).
+@inline(always)
+pub fn MemoryDeviceView.speed_mts(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x15u64) }
+
+@inline(always)
+pub fn MemoryDeviceView.manufacturer(me: MemoryDeviceView) -> Option<[u8]> { me.raw.field_string(0x17u64) }
+
+@inline(always)
+pub fn MemoryDeviceView.serial_number(me: MemoryDeviceView) -> Option<[u8]> { me.raw.field_string(0x18u64) }
+
+@inline(always)
+pub fn MemoryDeviceView.asset_tag(me: MemoryDeviceView) -> Option<[u8]> { me.raw.field_string(0x19u64) }
+
+@inline(always)
+pub fn MemoryDeviceView.part_number(me: MemoryDeviceView) -> Option<[u8]> { me.raw.field_string(0x1Au64) }
+
+@inline(always)
+pub fn MemoryDeviceView.attributes(me: MemoryDeviceView) -> Option<u8> { me.raw.field_u8(0x1Bu64) }
+
+/// DIMM rank from bits 3:0 of `attributes` (`0` = unknown).
+pub fn MemoryDeviceView.rank(me: MemoryDeviceView) -> Option<u8> {
+    let .Some(a) = me.attributes() else { return .None }
+    .Some(a & 0x0Fu8)
+}
+
+/// Extended size in MiB at offset `0x1C` (bits 30:0; valid when `size_raw == 0x7FFF`).
+pub fn MemoryDeviceView.extended_size_mb(me: MemoryDeviceView) -> Option<u32> {
+    let .Some(raw) = me.raw.field_u32(0x1Cu64) else { return .None }
+    .Some(raw & 0x7FFF_FFFFu32)
+}
+
+/// Configured memory speed in MT/s at offset `0x20`.
+@inline(always)
+pub fn MemoryDeviceView.configured_speed_mts(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x20u64) }
+
+/// Minimum operating voltage in millivolts at offset `0x22` (`0` = unknown).
+@inline(always)
+pub fn MemoryDeviceView.min_voltage_mv(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x22u64) }
+
+/// Maximum operating voltage in millivolts at offset `0x24` (`0` = unknown).
+@inline(always)
+pub fn MemoryDeviceView.max_voltage_mv(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x24u64) }
+
+/// Configured operating voltage in millivolts at offset `0x26` (`0` = unknown).
+@inline(always)
+pub fn MemoryDeviceView.configured_voltage_mv(me: MemoryDeviceView) -> Option<u16> { me.raw.field_u16(0x26u64) }
+
+/// Extended speed in MT/s at offset `0x54` (SMBIOS 3.3+, bits 30:0).
+pub fn MemoryDeviceView.extended_speed_mts(me: MemoryDeviceView) -> Option<u32> {
+    let .Some(raw) = me.raw.field_u32(0x54u64) else { return .None }
+    .Some(raw & 0x7FFF_FFFFu32)
+}
+
+/// Extended configured memory speed in MT/s at offset `0x58` (SMBIOS 3.3+, bits 30:0).
+pub fn MemoryDeviceView.extended_configured_speed_mts(me: MemoryDeviceView) -> Option<u32> {
+    let .Some(raw) = me.raw.field_u32(0x58u64) else { return .None }
+    .Some(raw & 0x7FFF_FFFFu32)
+}
+
+/// Effective memory device size in MiB, automatically resolving `0x7FFF -> extended_size_mb`.
+/// Returns `.Some(0)` if no module is installed, `.None` if unknown (`0xFFFF`).
+pub fn MemoryDeviceView.size_mb(me: MemoryDeviceView) -> Option<u64> {
+    let .Some(raw) = me.size_raw() else { return .None }
+    if raw == 0u16 {
+        .Some(0u64)
+    } else if raw == 0xFFFFu16 {
+        .None
+    } else if raw == 0x7FFFu16 {
+        let .Some(ext) = me.extended_size_mb() else { return .None }
+        .Some(ext.to_u64())
+    } else if (raw & 0x8000u16) != 0u16 {
+        // KiB granularity -> integer MiB
+        .Some((raw & 0x7FFFu16).to_u64() / 1024u64)
+    } else {
+        .Some(raw.to_u64())
+    }
+}
+
+/// Exact memory device capacity in bytes (handles KiB, MiB, and `0x7FFF` extended MiB).
+pub fn MemoryDeviceView.size_bytes(me: MemoryDeviceView) -> Option<u64> {
+    let .Some(raw) = me.size_raw() else { return .None }
+    if raw == 0u16 {
+        .Some(0u64)
+    } else if raw == 0xFFFFu16 {
+        .None
+    } else if raw == 0x7FFFu16 {
+        let .Some(ext) = me.extended_size_mb() else { return .None }
+        .Some(ext.to_u64() * 1_048_576u64)
+    } else if (raw & 0x8000u16) != 0u16 {
+        .Some((raw & 0x7FFFu16).to_u64() * 1024u64)
+    } else {
+        .Some(raw.to_u64() * 1_048_576u64)
+    }
+}
+
+/// Effective maximum speed in MT/s, following `0xFFFF -> extended_speed_mts`.
+pub fn MemoryDeviceView.effective_speed_mts(me: MemoryDeviceView) -> Option<u32> {
+    let .Some(sp) = me.speed_mts() else { return .None }
+    if sp == 0u16 {
+        .None
+    } else if sp == 0xFFFFu16 {
+        me.extended_speed_mts()
+    } else {
+        .Some(sp.to_u32())
+    }
+}
+
+/// Effective configured speed in MT/s, following `0xFFFF -> extended_configured_speed_mts`.
+pub fn MemoryDeviceView.effective_configured_speed_mts(me: MemoryDeviceView) -> Option<u32> {
+    let .Some(sp) = me.configured_speed_mts() else { return .None }
+    if sp == 0u16 {
+        .None
+    } else if sp == 0xFFFFu16 {
+        me.extended_configured_speed_mts()
+    } else {
+        .Some(sp.to_u32())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type 19 — Memory Array Mapped Address (`MemoryArrayMappedAddrView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 19 (Memory Array Mapped Address).
+@derive(Copy)
+pub struct MemoryArrayMappedAddrView {
+    pub raw: RawStructureView,
+}
+
+pub fn MemoryArrayMappedAddrView.from_raw(raw: RawStructureView) -> MemoryArrayMappedAddrView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_MEMORY_ARRAY_MAPPED_ADDR {
+        fail .TypeMismatch { expected: TYPE_MEMORY_ARRAY_MAPPED_ADDR, actual: raw.header.struct_type }
+    }
+    MemoryArrayMappedAddrView { raw }
+}
+
+@inline(always)
+pub fn MemoryArrayMappedAddrView.header(me: MemoryArrayMappedAddrView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn MemoryArrayMappedAddrView.starting_address_kb(me: MemoryArrayMappedAddrView) -> Option<u32> { me.raw.field_u32(0x04u64) }
+
+@inline(always)
+pub fn MemoryArrayMappedAddrView.ending_address_kb(me: MemoryArrayMappedAddrView) -> Option<u32> { me.raw.field_u32(0x08u64) }
+
+@inline(always)
+pub fn MemoryArrayMappedAddrView.array_handle(me: MemoryArrayMappedAddrView) -> Option<u16> { me.raw.field_u16(0x0Cu64) }
+
+@inline(always)
+pub fn MemoryArrayMappedAddrView.partition_width(me: MemoryArrayMappedAddrView) -> Option<u8> { me.raw.field_u8(0x0Eu64) }
+
+@inline(always)
+pub fn MemoryArrayMappedAddrView.ext_starting_address(me: MemoryArrayMappedAddrView) -> Option<u64> { me.raw.field_u64(0x0Fu64) }
+
+@inline(always)
+pub fn MemoryArrayMappedAddrView.ext_ending_address(me: MemoryArrayMappedAddrView) -> Option<u64> { me.raw.field_u64(0x17u64) }
+
+/// Effective starting physical address in bytes (`0xFFFF_FFFF` resolves via `ext_starting_address`).
+pub fn MemoryArrayMappedAddrView.effective_starting_address_bytes(me: MemoryArrayMappedAddrView) -> Option<u64> {
+    let .Some(sa) = me.starting_address_kb() else { return .None }
+    if sa == 0xFFFF_FFFFu32 {
+        me.ext_starting_address()
+    } else {
+        .Some(sa.to_u64() * 1024u64)
+    }
+}
+
+/// Effective ending physical address in bytes (`0xFFFF_FFFF` resolves via `ext_ending_address`).
+pub fn MemoryArrayMappedAddrView.effective_ending_address_bytes(me: MemoryArrayMappedAddrView) -> Option<u64> {
+    let .Some(ea) = me.ending_address_kb() else { return .None }
+    if ea == 0xFFFF_FFFFu32 {
+        me.ext_ending_address()
+    } else {
+        .Some(ea.to_u64() * 1024u64 + 1023u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type 22 — Portable Battery (`PortableBatteryView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 22 (Portable Battery).
+@derive(Copy)
+pub struct PortableBatteryView {
+    pub raw: RawStructureView,
+}
+
+pub fn PortableBatteryView.from_raw(raw: RawStructureView) -> PortableBatteryView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_PORTABLE_BATTERY {
+        fail .TypeMismatch { expected: TYPE_PORTABLE_BATTERY, actual: raw.header.struct_type }
+    }
+    PortableBatteryView { raw }
+}
+
+@inline(always)
+pub fn PortableBatteryView.header(me: PortableBatteryView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn PortableBatteryView.location(me: PortableBatteryView) -> Option<[u8]> { me.raw.field_string(0x04u64) }
+
+@inline(always)
+pub fn PortableBatteryView.manufacturer(me: PortableBatteryView) -> Option<[u8]> { me.raw.field_string(0x05u64) }
+
+@inline(always)
+pub fn PortableBatteryView.manufacture_date(me: PortableBatteryView) -> Option<[u8]> { me.raw.field_string(0x06u64) }
+
+@inline(always)
+pub fn PortableBatteryView.serial_number(me: PortableBatteryView) -> Option<[u8]> { me.raw.field_string(0x07u64) }
+
+@inline(always)
+pub fn PortableBatteryView.device_name(me: PortableBatteryView) -> Option<[u8]> { me.raw.field_string(0x08u64) }
+
+@inline(always)
+pub fn PortableBatteryView.device_chemistry(me: PortableBatteryView) -> Option<u8> { me.raw.field_u8(0x09u64) }
+
+@inline(always)
+pub fn PortableBatteryView.design_capacity(me: PortableBatteryView) -> Option<u16> { me.raw.field_u16(0x0Au64) }
+
+@inline(always)
+pub fn PortableBatteryView.design_voltage_mv(me: PortableBatteryView) -> Option<u16> { me.raw.field_u16(0x0Cu64) }
+
+@inline(always)
+pub fn PortableBatteryView.sbds_version_number(me: PortableBatteryView) -> Option<[u8]> { me.raw.field_string(0x0Eu64) }
+
+@inline(always)
+pub fn PortableBatteryView.max_error_percent(me: PortableBatteryView) -> Option<u8> { me.raw.field_u8(0x0Fu64) }
+
+@inline(always)
+pub fn PortableBatteryView.sbds_serial_number(me: PortableBatteryView) -> Option<u16> { me.raw.field_u16(0x10u64) }
+
+@inline(always)
+pub fn PortableBatteryView.sbds_manufacture_date(me: PortableBatteryView) -> Option<u16> { me.raw.field_u16(0x12u64) }
+
+@inline(always)
+pub fn PortableBatteryView.sbds_device_chemistry(me: PortableBatteryView) -> Option<[u8]> { me.raw.field_string(0x14u64) }
+
+@inline(always)
+pub fn PortableBatteryView.design_capacity_multiplier(me: PortableBatteryView) -> Option<u8> { me.raw.field_u8(0x15u64) }
+
+@inline(always)
+pub fn PortableBatteryView.oem_specific(me: PortableBatteryView) -> Option<u32> { me.raw.field_u32(0x16u64) }
+
+/// Effective design capacity in mWh (`design_capacity * multiplier`, defaulting multiplier to `1`).
+pub fn PortableBatteryView.effective_design_capacity_mwh(me: PortableBatteryView) -> Option<u64> {
+    let .Some(cap) = me.design_capacity() else { return .None }
+    let mult: u64 = match me.design_capacity_multiplier() {
+        .Some(m) => if m == 0u8 { 1u64 } else { m.to_u64() },
+        .None => 1u64,
+    }
+    .Some(cap.to_u64() * mult)
+}
+
+// ---------------------------------------------------------------------------
+// Type 32 — System Boot Information (`SystemBootInfoView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 32 (System Boot Information).
+@derive(Copy)
+pub struct SystemBootInfoView {
+    pub raw: RawStructureView,
+}
+
+pub fn SystemBootInfoView.from_raw(raw: RawStructureView) -> SystemBootInfoView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_SYSTEM_BOOT_INFO {
+        fail .TypeMismatch { expected: TYPE_SYSTEM_BOOT_INFO, actual: raw.header.struct_type }
+    }
+    SystemBootInfoView { raw }
+}
+
+@inline(always)
+pub fn SystemBootInfoView.header(me: SystemBootInfoView) -> SmbiosHeader { me.raw.header }
+
+/// Borrow the 1..=10-byte Boot Status slice starting at offset `0x0A`.
+pub fn SystemBootInfoView.boot_status_bytes(me: SystemBootInfoView) -> Option<[u8]> {
+    let flen: u64 = me.raw.header.length.to_u64()
+    if flen < 0x0Bu64 {
+        return .None
+    }
+    let end: u64 = if flen < 0x14u64 { flen } else { 0x14u64 }
+    me.raw.field_slice(0x0Au64, end)
+}
+
+/// Primary System Boot Status code (byte at offset `0x0A`; `0` = NoErrors).
+@inline(always)
+pub fn SystemBootInfoView.boot_status(me: SystemBootInfoView) -> Option<u8> { me.raw.field_u8(0x0Au64) }
+
+// ---------------------------------------------------------------------------
+// Type 38 — IPMI Device Information (`IpmiDeviceView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 38 (IPMI Device Information).
+@derive(Copy)
+pub struct IpmiDeviceView {
+    pub raw: RawStructureView,
+}
+
+pub fn IpmiDeviceView.from_raw(raw: RawStructureView) -> IpmiDeviceView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_IPMI_DEVICE {
+        fail .TypeMismatch { expected: TYPE_IPMI_DEVICE, actual: raw.header.struct_type }
+    }
+    IpmiDeviceView { raw }
+}
+
+@inline(always)
+pub fn IpmiDeviceView.header(me: IpmiDeviceView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn IpmiDeviceView.interface_type(me: IpmiDeviceView) -> Option<u8> { me.raw.field_u8(0x04u64) }
+
+@inline(always)
+pub fn IpmiDeviceView.ipmi_spec_revision(me: IpmiDeviceView) -> Option<u8> { me.raw.field_u8(0x05u64) }
+
+@inline(always)
+pub fn IpmiDeviceView.i2c_slave_address(me: IpmiDeviceView) -> Option<u8> { me.raw.field_u8(0x06u64) }
+
+@inline(always)
+pub fn IpmiDeviceView.nv_storage_address(me: IpmiDeviceView) -> Option<u8> { me.raw.field_u8(0x07u64) }
+
+@inline(always)
+pub fn IpmiDeviceView.base_address(me: IpmiDeviceView) -> Option<u64> { me.raw.field_u64(0x08u64) }
+
+@inline(always)
+pub fn IpmiDeviceView.base_address_modifier(me: IpmiDeviceView) -> Option<u8> { me.raw.field_u8(0x10u64) }
+
+@inline(always)
+pub fn IpmiDeviceView.interrupt_number(me: IpmiDeviceView) -> Option<u8> { me.raw.field_u8(0x11u64) }
+
+// ---------------------------------------------------------------------------
+// Type 41 — Onboard Devices Extended Information (`OnboardExtendedView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 41 (Onboard Devices Extended Information).
+@derive(Copy)
+pub struct OnboardExtendedView {
+    pub raw: RawStructureView,
+}
+
+pub fn OnboardExtendedView.from_raw(raw: RawStructureView) -> OnboardExtendedView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_ONBOARD_EXTENDED {
+        fail .TypeMismatch { expected: TYPE_ONBOARD_EXTENDED, actual: raw.header.struct_type }
+    }
+    OnboardExtendedView { raw }
+}
+
+@inline(always)
+pub fn OnboardExtendedView.header(me: OnboardExtendedView) -> SmbiosHeader { me.raw.header }
+
+@inline(always)
+pub fn OnboardExtendedView.reference_designation(me: OnboardExtendedView) -> Option<[u8]> { me.raw.field_string(0x04u64) }
+
+/// Raw device type byte at offset `0x05` (bit 7 = enabled, bits 6:0 = device type enum).
+@inline(always)
+pub fn OnboardExtendedView.device_type_raw(me: OnboardExtendedView) -> Option<u8> { me.raw.field_u8(0x05u64) }
+
+/// Device type enum (bits 6:0 of offset `0x05`).
+pub fn OnboardExtendedView.device_type(me: OnboardExtendedView) -> Option<u8> {
+    let .Some(b) = me.device_type_raw() else { return .None }
+    .Some(b & 0x7Fu8)
+}
+
+/// Whether the onboard device is enabled (bit 7 of offset `0x05`).
+pub fn OnboardExtendedView.is_enabled(me: OnboardExtendedView) -> Option<bool> {
+    let .Some(b) = me.device_type_raw() else { return .None }
+    .Some((b & 0x80u8) != 0u8)
+}
+
+@inline(always)
+pub fn OnboardExtendedView.device_type_instance(me: OnboardExtendedView) -> Option<u8> { me.raw.field_u8(0x06u64) }
+
+@inline(always)
+pub fn OnboardExtendedView.segment_group(me: OnboardExtendedView) -> Option<u16> { me.raw.field_u16(0x07u64) }
+
+@inline(always)
+pub fn OnboardExtendedView.bus(me: OnboardExtendedView) -> Option<u8> { me.raw.field_u8(0x09u64) }
+
+@inline(always)
+pub fn OnboardExtendedView.device_function(me: OnboardExtendedView) -> Option<u8> { me.raw.field_u8(0x0Au64) }
+
+pub fn OnboardExtendedView.pci_device(me: OnboardExtendedView) -> Option<u8> {
+    let .Some(df) = me.device_function() else { return .None }
+    if df == 0xFFu8 { .None } else { .Some(df >> 3u8) }
+}
+
+pub fn OnboardExtendedView.pci_function(me: OnboardExtendedView) -> Option<u8> {
+    let .Some(df) = me.device_function() else { return .None }
+    if df == 0xFFu8 { .None } else { .Some(df & 0x07u8) }
+}
+
+// ---------------------------------------------------------------------------
+// Type 43 — TPM Device (`TpmDeviceView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 43 (TPM Device).
+@derive(Copy)
+pub struct TpmDeviceView {
+    pub raw: RawStructureView,
+}
+
+pub fn TpmDeviceView.from_raw(raw: RawStructureView) -> TpmDeviceView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_TPM_DEVICE {
+        fail .TypeMismatch { expected: TYPE_TPM_DEVICE, actual: raw.header.struct_type }
+    }
+    TpmDeviceView { raw }
+}
+
+@inline(always)
+pub fn TpmDeviceView.header(me: TpmDeviceView) -> SmbiosHeader { me.raw.header }
+
+/// 4-byte ASCII TCG Vendor ID at offset `0x04..0x08`.
+@inline(always)
+pub fn TpmDeviceView.vendor_id(me: TpmDeviceView) -> Option<[u8]> { me.raw.field_slice(0x04u64, 0x08u64) }
+
+@inline(always)
+pub fn TpmDeviceView.major_spec_version(me: TpmDeviceView) -> Option<u8> { me.raw.field_u8(0x08u64) }
+
+@inline(always)
+pub fn TpmDeviceView.minor_spec_version(me: TpmDeviceView) -> Option<u8> { me.raw.field_u8(0x09u64) }
+
+@inline(always)
+pub fn TpmDeviceView.firmware_version_1(me: TpmDeviceView) -> Option<u32> { me.raw.field_u32(0x0Au64) }
+
+@inline(always)
+pub fn TpmDeviceView.firmware_version_2(me: TpmDeviceView) -> Option<u32> { me.raw.field_u32(0x0Eu64) }
+
+@inline(always)
+pub fn TpmDeviceView.description(me: TpmDeviceView) -> Option<[u8]> { me.raw.field_string(0x12u64) }
+
+@inline(always)
+pub fn TpmDeviceView.characteristics(me: TpmDeviceView) -> Option<u64> { me.raw.field_u64(0x13u64) }
+
+@inline(always)
+pub fn TpmDeviceView.oem_defined(me: TpmDeviceView) -> Option<u32> { me.raw.field_u32(0x1Bu64) }
+
+// ---------------------------------------------------------------------------
+// Type 127 — End-of-Table (`EndOfTableView`)
+// ---------------------------------------------------------------------------
+
+/// Zero-alloc view over SMBIOS Type 127 (End-of-Table).
+@derive(Copy)
+pub struct EndOfTableView {
+    pub raw: RawStructureView,
+}
+
+pub fn EndOfTableView.from_raw(raw: RawStructureView) -> EndOfTableView fails { SmbiosError } {
+    if raw.header.struct_type != TYPE_END_OF_TABLE {
+        fail .TypeMismatch { expected: TYPE_END_OF_TABLE, actual: raw.header.struct_type }
+    }
+    EndOfTableView { raw }
+}
+
+@inline(always)
+pub fn EndOfTableView.header(me: EndOfTableView) -> SmbiosHeader { me.raw.header }
+
+// ---------------------------------------------------------------------------
+// Unified Typed Dispatch (`TypedStructureView`)
+// ---------------------------------------------------------------------------
+
+/// Unified zero-allocation `@derive(Copy)` dispatch enum covering all typed
+/// SMBIOS structures plus `Inactive` (Type 126) and `Unknown`/OEM structures.
+@derive(Copy)
+pub enum TypedStructureView {
+    BiosInfo(BiosInfoView)
+    SystemInfo(SystemInfoView)
+    BaseboardInfo(BaseboardInfoView)
+    ChassisInfo(ChassisInfoView)
+    ProcessorInfo(ProcessorInfoView)
+    CacheInfo(CacheInfoView)
+    SystemSlot(SystemSlotView)
+    OemStrings(OemStringsView)
+    PhysicalMemoryArray(PhysicalMemoryArrayView)
+    MemoryDevice(MemoryDeviceView)
+    MemoryArrayMappedAddr(MemoryArrayMappedAddrView)
+    PortableBattery(PortableBatteryView)
+    SystemBootInfo(SystemBootInfoView)
+    IpmiDevice(IpmiDeviceView)
+    OnboardExtended(OnboardExtendedView)
+    TpmDevice(TpmDeviceView)
+    Inactive(RawStructureView)
+    EndOfTable(EndOfTableView)
+    Unknown(RawStructureView)
+}
+
+/// Downcast a `RawStructureView` into its typed `TypedStructureView` variant.
+/// Zero heap allocations.
+pub fn RawStructureView.to_typed(me: RawStructureView) -> TypedStructureView {
+    match me.header.struct_type {
+        TYPE_BIOS_INFO => .BiosInfo(BiosInfoView { raw: me }),
+        TYPE_SYSTEM_INFO => .SystemInfo(SystemInfoView { raw: me }),
+        TYPE_BASEBOARD_INFO => .BaseboardInfo(BaseboardInfoView { raw: me }),
+        TYPE_CHASSIS_INFO => .ChassisInfo(ChassisInfoView { raw: me }),
+        TYPE_PROCESSOR_INFO => .ProcessorInfo(ProcessorInfoView { raw: me }),
+        TYPE_CACHE_INFO => .CacheInfo(CacheInfoView { raw: me }),
+        TYPE_SYSTEM_SLOT => .SystemSlot(SystemSlotView { raw: me }),
+        TYPE_OEM_STRINGS => .OemStrings(OemStringsView { raw: me }),
+        TYPE_PHYSICAL_MEMORY_ARRAY => .PhysicalMemoryArray(PhysicalMemoryArrayView { raw: me }),
+        TYPE_MEMORY_DEVICE => .MemoryDevice(MemoryDeviceView { raw: me }),
+        TYPE_MEMORY_ARRAY_MAPPED_ADDR => .MemoryArrayMappedAddr(MemoryArrayMappedAddrView { raw: me }),
+        TYPE_PORTABLE_BATTERY => .PortableBattery(PortableBatteryView { raw: me }),
+        TYPE_SYSTEM_BOOT_INFO => .SystemBootInfo(SystemBootInfoView { raw: me }),
+        TYPE_IPMI_DEVICE => .IpmiDevice(IpmiDeviceView { raw: me }),
+        TYPE_ONBOARD_EXTENDED => .OnboardExtended(OnboardExtendedView { raw: me }),
+        TYPE_TPM_DEVICE => .TpmDevice(TpmDeviceView { raw: me }),
+        TYPE_INACTIVE => .Inactive(me),
+        TYPE_END_OF_TABLE => .EndOfTable(EndOfTableView { raw: me }),
+        _ => .Unknown(me),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Hardware Inventory Summary (`scan_smbios_summary`)
+// ---------------------------------------------------------------------------
+
+/// Hardware inventory summary extracted in a single zero-allocation scan over
+/// an SMBIOS Structure Table (56 bytes, `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct SmbiosSummary {
+    pub total_cache_kb: u64,
+    pub total_memory_mb: u64,
+    pub total_structures: u32,
+    pub total_cores: u32,
+    pub total_threads: u32,
+    pub total_strings: u32,
+    pub processor_count: u16,
+    pub populated_processor_count: u16,
+    pub cache_count: u16,
+    pub slot_count: u16,
+    pub memory_device_count: u16,
+    pub populated_dimm_count: u16,
+    pub onboard_device_count: u16,
+    pub tpm_major: u8,
+    pub tpm_minor: u8,
+    pub has_bios: bool,
+    pub has_system: bool,
+    pub has_baseboard: bool,
+    pub has_chassis: bool,
+    pub has_tpm: bool,
+    pub has_end_of_table: bool,
+}
+
+/// Scan an SMBIOS table slice in a single pass and return its `SmbiosSummary`
+/// with **0 heap allocations**.
+pub fn scan_smbios_summary(table_bytes: [u8]) -> SmbiosSummary {
+    SmbiosTableView.new(table_bytes, .None).scan_summary()
+}
+
+/// Scan this `SmbiosTableView` in a single pass and aggregate hardware totals
+/// with **0 heap allocations**.
+pub fn SmbiosTableView.scan_summary(me: SmbiosTableView) -> SmbiosSummary {
+    let s: SmbiosSummary = SmbiosSummary {
+        total_cache_kb: 0u64,
+        total_memory_mb: 0u64,
+        total_structures: 0u32,
+        total_cores: 0u32,
+        total_threads: 0u32,
+        total_strings: 0u32,
+        processor_count: 0u16,
+        populated_processor_count: 0u16,
+        cache_count: 0u16,
+        slot_count: 0u16,
+        memory_device_count: 0u16,
+        populated_dimm_count: 0u16,
+        onboard_device_count: 0u16,
+        tpm_major: 0u8,
+        tpm_minor: 0u8,
+        has_bios: false,
+        has_system: false,
+        has_baseboard: false,
+        has_chassis: false,
+        has_tpm: false,
+        has_end_of_table: false,
+    }
+    let it: StructureIter = me.iter()
+    loop {
+        let .Some(raw) = it.next() else { break }
+        s.total_structures += 1u32
+        s.total_strings += raw.strings.count().to_u32()
+        match raw.to_typed() {
+            .BiosInfo(_) => {
+                s.has_bios = true
+            }
+            .SystemInfo(_) => {
+                s.has_system = true
+            }
+            .BaseboardInfo(_) => {
+                s.has_baseboard = true
+            }
+            .ChassisInfo(_) => {
+                s.has_chassis = true
+            }
+            .ProcessorInfo(cpu) => {
+                s.processor_count += 1u16
+                if cpu.is_socket_populated() {
+                    s.populated_processor_count += 1u16
+                    if cpu.effective_core_count() is .Some(c) {
+                        s.total_cores += c.to_u32()
+                    }
+                    if cpu.effective_thread_count() is .Some(t) {
+                        s.total_threads += t.to_u32()
+                    }
+                }
+            }
+            .CacheInfo(c) => {
+                s.cache_count += 1u16
+                if c.effective_installed_size_kb() is .Some(kb) {
+                    s.total_cache_kb += kb
+                }
+            }
+            .SystemSlot(_) => {
+                s.slot_count += 1u16
+            }
+            .MemoryDevice(dimm) => {
+                s.memory_device_count += 1u16
+                if dimm.size_mb() is .Some(mb) {
+                    if mb > 0u64 {
+                        s.populated_dimm_count += 1u16
+                        s.total_memory_mb += mb
+                    }
+                }
+            }
+            .OnboardExtended(_) => {
+                s.onboard_device_count += 1u16
+            }
+            .TpmDevice(tpm) => {
+                s.has_tpm = true
+                if tpm.major_spec_version() is .Some(maj) {
+                    s.tpm_major = maj
+                }
+                if tpm.minor_spec_version() is .Some(min) {
+                    s.tpm_minor = min
+                }
+            }
+            .EndOfTable(_) => {
+                s.has_end_of_table = true
+            }
+            _ => {}
+        }
+    }
+    s
+}

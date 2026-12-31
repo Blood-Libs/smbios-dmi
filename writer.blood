@@ -1,0 +1,878 @@
+/// Canonical DMTF SMBIOS binary writer (`SmbiosWriter`) emitting typed or raw
+/// structures with automatic 1-based `\0\0`-terminated string tables, Type 127
+/// End-of-Table markers, and checksummed 32-bit (`_SM_` / `_DMI_`) and 64-bit
+/// (`_SM3_`) Entry Points.
+namespace smbios_dmi
+
+// ---------------------------------------------------------------------------
+// Internal Per-Structure String Builder
+// ---------------------------------------------------------------------------
+
+/// Collects non-empty strings for a single SMBIOS structure and assigns
+/// 1-based string indices (`0` for empty strings).
+priv struct StrSectionBuilder {
+    priv bytes: std.bytes.Bytes,
+    priv count: u64,
+}
+
+priv fn StrSectionBuilder.new() -> StrSectionBuilder {
+    StrSectionBuilder {
+        bytes: std.bytes.Bytes.new(),
+        count: 0u64,
+    }
+}
+
+/// Add a string (as UTF-8 `str`) and return its 1-based SMBIOS string index
+/// (`0` if empty). Rejects embedded NUL bytes and >255 strings.
+priv fn StrSectionBuilder.add(mut me: StrSectionBuilder, s: str) -> u8 fails { SmbiosError } {
+    let raw: [u8] = s
+    if raw.len() == 0u64 {
+        return 0u8
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            fail .InvalidStringPayload
+        }
+        i += 1u64
+    }
+    if me.count >= 255u64 {
+        fail .TooManyStrings { count: me.count + 1u64 }
+    }
+    me.count += 1u64
+    me.bytes.push_bytes(raw)
+    me.bytes.push_byte(0u8)
+    me.count.to_u8()
+}
+
+/// Append the collected string section and mandatory `\0\0` terminator to `out`.
+priv fn StrSectionBuilder.finish_into(me: StrSectionBuilder, mut out: std.bytes.Bytes) {
+    if me.count == 0u64 {
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+    } else {
+        // Each string already ended with a single `\0`, so one extra `\0` produces `\0\0`.
+        out.push_bytes(me.bytes.view_of())
+        out.push_byte(0u8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed Writer Parameter Records
+// ---------------------------------------------------------------------------
+
+/// Specification for emitting a Type 0 BIOS Information structure (26 bytes formatted).
+pub struct BiosInfoSpec {
+    pub handle: u16 = 0x0000u16,
+    pub vendor: str = "",
+    pub version: str = "",
+    pub starting_address_segment: u16 = 0x0000u16,
+    pub release_date: str = "",
+    pub rom_size_raw: u8 = 0xFFu8,
+    pub characteristics: u64 = 0u64,
+    pub characteristics_ext1: u8 = 0u8,
+    pub characteristics_ext2: u8 = 0u8,
+    pub major_release: u8 = 0xFFu8,
+    pub minor_release: u8 = 0xFFu8,
+    pub ec_major_release: u8 = 0xFFu8,
+    pub ec_minor_release: u8 = 0xFFu8,
+    pub extended_rom_size_raw: u16 = 0u16,
+}
+
+/// Specification for emitting a Type 1 System Information structure (27 bytes formatted).
+pub struct SystemInfoSpec {
+    pub handle: u16 = 0x0001u16,
+    pub manufacturer: str = "",
+    pub product_name: str = "",
+    pub version: str = "",
+    pub serial_number: str = "",
+    pub uuid: SystemUuid = SystemUuid { bytes: [0u8; 16] },
+    pub wake_up_type: u8 = 0x06u8,
+    pub sku_number: str = "",
+    pub family: str = "",
+}
+
+/// Specification for emitting a Type 2 Baseboard Information structure (15 bytes formatted).
+pub struct BaseboardInfoSpec {
+    pub handle: u16 = 0x0002u16,
+    pub manufacturer: str = "",
+    pub product: str = "",
+    pub version: str = "",
+    pub serial_number: str = "",
+    pub asset_tag: str = "",
+    pub feature_flags: u8 = 0x09u8,
+    pub location_in_chassis: str = "",
+    pub chassis_handle: u16 = 0x0003u16,
+    pub board_type: u8 = 0x0Au8,
+}
+
+/// Specification for emitting a Type 3 System Chassis structure (22 bytes formatted, 0 contained elements).
+pub struct ChassisInfoSpec {
+    pub handle: u16 = 0x0003u16,
+    pub manufacturer: str = "",
+    pub chassis_type_raw: u8 = 0x17u8,
+    pub version: str = "",
+    pub serial_number: str = "",
+    pub asset_tag: str = "",
+    pub bootup_state: u8 = 0x03u8,
+    pub power_supply_state: u8 = 0x03u8,
+    pub thermal_state: u8 = 0x03u8,
+    pub security_status: u8 = 0x03u8,
+    pub oem_defined: u32 = 0u32,
+    pub height: u8 = 2u8,
+    pub power_cords: u8 = 2u8,
+    pub sku_number: str = "",
+}
+
+/// Specification for emitting a Type 4 Processor Information structure (50 bytes formatted, SMBIOS 3.6).
+pub struct ProcessorInfoSpec {
+    pub handle: u16 = 0x0004u16,
+    pub socket_designation: str = "",
+    pub processor_type: u8 = 0x03u8,
+    pub family: u8 = 0xFEu8,
+    pub manufacturer: str = "",
+    pub processor_id: u64 = 0u64,
+    pub version: str = "",
+    pub voltage: u8 = 0x8Cu8,
+    pub external_clock: u16 = 100u16,
+    pub max_speed: u16 = 4000u16,
+    pub current_speed: u16 = 3200u16,
+    pub status: u8 = 0x41u8,
+    pub upgrade: u8 = 0x01u8,
+    pub l1_cache_handle: u16 = 0xFFFFu16,
+    pub l2_cache_handle: u16 = 0xFFFFu16,
+    pub l3_cache_handle: u16 = 0xFFFFu16,
+    pub serial_number: str = "",
+    pub asset_tag: str = "",
+    pub part_number: str = "",
+    pub core_count: u8 = 0u8,
+    pub core_enabled: u8 = 0u8,
+    pub thread_count: u8 = 0u8,
+    pub characteristics: u16 = 0x00FCu16,
+    pub family2: u16 = 0x006Bu16,
+    pub core_count2: u16 = 0u16,
+    pub core_enabled2: u16 = 0u16,
+    pub thread_count2: u16 = 0u16,
+    pub thread_enabled: u16 = 0u16,
+}
+
+/// Specification for emitting a Type 7 Cache Information structure (27 bytes formatted).
+pub struct CacheInfoSpec {
+    pub handle: u16 = 0x0007u16,
+    pub socket_designation: str = "",
+    pub config: u16 = 0x0180u16,
+    pub max_size: u16 = 0u16,
+    pub installed_size: u16 = 0u16,
+    pub supported_sram: u16 = 0x0020u16,
+    pub current_sram: u16 = 0x0020u16,
+    pub cache_speed: u8 = 0u8,
+    pub error_correction: u8 = 0x05u8,
+    pub cache_type: u8 = 0x05u8,
+    pub associativity: u8 = 0x07u8,
+    pub max_size2: u32 = 0u32,
+    pub installed_size2: u32 = 0u32,
+}
+
+/// Specification for emitting a Type 9 System Slot structure (19 bytes formatted).
+pub struct SystemSlotSpec {
+    pub handle: u16 = 0x0009u16,
+    pub designation: str = "",
+    pub slot_type: u8 = 0xC6u8,
+    pub data_bus_width: u8 = 0x0Du8,
+    pub current_usage: u8 = 0x04u8,
+    pub slot_length: u8 = 0x04u8,
+    pub slot_id: u16 = 1u16,
+    pub characteristics1: u8 = 0x0Cu8,
+    pub characteristics2: u8 = 0x07u8,
+    pub segment_group: u16 = 0u16,
+    pub bus: u8 = 0x10u8,
+    pub device_function: u8 = 0x00u8,
+}
+
+/// Specification for emitting a Type 16 Physical Memory Array structure (23 bytes formatted).
+@derive(Copy, Eq, Show)
+pub struct PhysicalMemoryArraySpec {
+    pub handle: u16 = 0x0010u16,
+    pub location: u8 = 0x03u8,
+    pub use_kind: u8 = 0x03u8,
+    pub error_correction: u8 = 0x05u8,
+    pub max_capacity_kb: u32 = 0x8000_0000u32,
+    pub error_info_handle: u16 = 0xFFFEu16,
+    pub number_of_devices: u16 = 8u16,
+    pub ext_max_capacity_bytes: u64 = 0u64,
+}
+
+/// Specification for emitting a Type 17 Memory Device structure (40 bytes formatted).
+pub struct MemoryDeviceSpec {
+    pub handle: u16 = 0x0011u16,
+    pub array_handle: u16 = 0x0010u16,
+    pub error_info_handle: u16 = 0xFFFEu16,
+    pub total_width: u16 = 72u16,
+    pub data_width: u16 = 64u16,
+    pub size_raw: u16 = 0x7FFFu16,
+    pub form_factor: u8 = 0x09u8,
+    pub device_set: u8 = 0u8,
+    pub device_locator: str = "",
+    pub bank_locator: str = "",
+    pub memory_type: u8 = 0x22u8,
+    pub type_detail: u16 = 0x0080u16,
+    pub speed_mts: u16 = 5600u16,
+    pub manufacturer: str = "",
+    pub serial_number: str = "",
+    pub asset_tag: str = "",
+    pub part_number: str = "",
+    pub attributes: u8 = 2u8,
+    pub extended_size_mb: u32 = 65536u32,
+    pub configured_speed_mts: u16 = 5600u16,
+    pub min_voltage_mv: u16 = 1100u16,
+    pub max_voltage_mv: u16 = 1100u16,
+    pub configured_voltage_mv: u16 = 1100u16,
+}
+
+/// Specification for emitting a Type 19 Memory Array Mapped Address structure (31 bytes formatted).
+@derive(Copy, Eq, Show)
+pub struct MemoryArrayMappedAddrSpec {
+    pub handle: u16 = 0x0013u16,
+    pub starting_address_kb: u32 = 0xFFFF_FFFFu32,
+    pub ending_address_kb: u32 = 0xFFFF_FFFFu32,
+    pub array_handle: u16 = 0x0010u16,
+    pub partition_width: u8 = 8u8,
+    pub ext_starting_address: u64 = 0u64,
+    pub ext_ending_address: u64 = 0u64,
+}
+
+/// Specification for emitting a Type 22 Portable Battery structure (26 bytes formatted).
+pub struct PortableBatterySpec {
+    pub handle: u16 = 0x0016u16,
+    pub location: str = "",
+    pub manufacturer: str = "",
+    pub manufacture_date: str = "",
+    pub serial_number: str = "",
+    pub device_name: str = "",
+    pub device_chemistry: u8 = 0x06u8,
+    pub design_capacity: u16 = 0u16,
+    pub design_voltage_mv: u16 = 0u16,
+    pub sbds_version_number: str = "",
+    pub max_error_percent: u8 = 0xFFu8,
+    pub sbds_serial_number: u16 = 0u16,
+    pub sbds_manufacture_date: u16 = 0u16,
+    pub sbds_device_chemistry: str = "",
+    pub design_capacity_multiplier: u8 = 1u8,
+    pub oem_specific: u32 = 0u32,
+}
+
+/// Specification for emitting a Type 38 IPMI Device Information structure (18 bytes formatted).
+@derive(Copy, Eq, Show)
+pub struct IpmiDeviceSpec {
+    pub handle: u16 = 0x0026u16,
+    pub interface_type: u8 = 0x01u8,
+    pub ipmi_spec_revision: u8 = 0x20u8,
+    pub i2c_slave_address: u8 = 0x20u8,
+    pub nv_storage_address: u8 = 0xFFu8,
+    pub base_address: u64 = 0x0000_0000_0000_0CA3u64,
+    pub base_address_modifier: u8 = 0x00u8,
+    pub interrupt_number: u8 = 0u8,
+}
+
+/// Specification for emitting a Type 41 Onboard Devices Extended structure (11 bytes formatted).
+pub struct OnboardExtendedSpec {
+    pub handle: u16 = 0x0029u16,
+    pub reference_designation: str = "",
+    pub device_type_raw: u8 = 0x85u8,
+    pub device_type_instance: u8 = 1u8,
+    pub segment_group: u16 = 0u16,
+    pub bus: u8 = 0u8,
+    pub device_function: u8 = 0u8,
+}
+
+/// Specification for emitting a Type 43 TPM Device structure (31 bytes formatted).
+pub struct TpmDeviceSpec {
+    pub handle: u16 = 0x002Bu16,
+    pub vendor_id: [u8; 4] = [0x49u8, 0x46u8, 0x58u8, 0x00u8],
+    pub major_spec_version: u8 = 2u8,
+    pub minor_spec_version: u8 = 0u8,
+    pub firmware_version_1: u32 = 0x0007_0055u32,
+    pub firmware_version_2: u32 = 0x0000_1200u32,
+    pub description: str = "",
+    pub characteristics: u64 = 0x0000_0000_0000_0008u64,
+    pub oem_defined: u32 = 0u32,
+}
+
+// ---------------------------------------------------------------------------
+// Canonical SMBIOS Table & Entry Point Writer (`SmbiosWriter`)
+// ---------------------------------------------------------------------------
+
+/// Canonical binary SMBIOS Structure Table writer with automatic string table
+/// generation (`\0\0`), maximum-structure tracking, and checksummed 32-bit /
+/// 64-bit Entry Point emission.
+pub struct SmbiosWriter {
+    priv buf: std.bytes.Bytes,
+    priv struct_count: u16,
+    priv max_struct_size: u16,
+}
+
+/// Create a new empty `SmbiosWriter`.
+pub fn SmbiosWriter.new() -> SmbiosWriter {
+    SmbiosWriter {
+        buf: std.bytes.Bytes.new(),
+        struct_count: 0u16,
+        max_struct_size: 0u16,
+    }
+}
+
+/// Create a new `SmbiosWriter` with preallocated byte capacity.
+pub fn SmbiosWriter.with_capacity(cap: u64) -> SmbiosWriter {
+    SmbiosWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        struct_count: 0u16,
+        max_struct_size: 0u16,
+    }
+}
+
+/// Number of structures emitted so far.
+@inline(always)
+pub fn SmbiosWriter.structure_count(me: SmbiosWriter) -> u16 {
+    me.struct_count
+}
+
+/// Largest single structure wire size (formatted + strings + `\0\0`) emitted so far.
+@inline(always)
+pub fn SmbiosWriter.max_structure_size(me: SmbiosWriter) -> u16 {
+    me.max_struct_size
+}
+
+/// Current byte length of the emitted SMBIOS Structure Table.
+@inline(always)
+pub fn SmbiosWriter.byte_len(me: SmbiosWriter) -> u64 {
+    me.buf.len()
+}
+
+/// Record structure count and largest structure size after appending one structure.
+priv fn SmbiosWriter.record_emitted(mut me: SmbiosWriter, start_len: u64) {
+    let sz: u64 = me.buf.len() - start_len
+    if sz > me.max_struct_size.to_u64() {
+        me.max_struct_size = if sz > 0xFFFFu64 { 0xFFFFu16 } else { sz.to_u16() }
+    }
+    if me.struct_count < 0xFFFFu16 {
+        me.struct_count += 1u16
+    }
+}
+
+/// Emit a raw SMBIOS structure given `struct_type`, `handle`, formatted `body`
+/// (bytes starting at offset `0x04`, excluding the 4-byte header), and string
+/// list `strings`.
+pub fn SmbiosWriter.write_raw(
+    mut me: SmbiosWriter,
+    struct_type: u8,
+    handle: u16,
+    body: [u8],
+    strings: [str],
+) fails { SmbiosError } {
+    let flen: u64 = SMBIOS_HEADER_LEN + body.len()
+    if flen > 255u64 {
+        fail .StructureTooLarge { length: flen }
+    }
+    if strings.len() > 255u64 {
+        fail .TooManyStrings { count: strings.len() }
+    }
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let i: u64 = 0u64
+    while i < strings.len() {
+        let s: str = strings[i].clone()
+        let raw_s: [u8] = s
+        if raw_s.len() == 0u64 {
+            fail .InvalidStringPayload
+        }
+        let _ = sb.add(s)?
+        i += 1u64
+    }
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(struct_type)
+    me.buf.push_byte(flen.to_u8())
+    me.buf.push_u16_le(handle)
+    me.buf.push_bytes(body)
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 0 (BIOS Information).
+pub fn SmbiosWriter.write_bios_info(mut me: SmbiosWriter, spec: BiosInfoSpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_vendor: u8 = sb.add(spec.vendor)?
+    let idx_ver: u8 = sb.add(spec.version)?
+    let idx_date: u8 = sb.add(spec.release_date)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_BIOS_INFO)
+    me.buf.push_byte(26u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(idx_vendor)
+    me.buf.push_byte(idx_ver)
+    me.buf.push_u16_le(spec.starting_address_segment)
+    me.buf.push_byte(idx_date)
+    me.buf.push_byte(spec.rom_size_raw)
+    me.buf.push_u64_le(spec.characteristics)
+    me.buf.push_byte(spec.characteristics_ext1)
+    me.buf.push_byte(spec.characteristics_ext2)
+    me.buf.push_byte(spec.major_release)
+    me.buf.push_byte(spec.minor_release)
+    me.buf.push_byte(spec.ec_major_release)
+    me.buf.push_byte(spec.ec_minor_release)
+    me.buf.push_u16_le(spec.extended_rom_size_raw)
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 1 (System Information).
+pub fn SmbiosWriter.write_system_info(mut me: SmbiosWriter, spec: SystemInfoSpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_mfg: u8 = sb.add(spec.manufacturer)?
+    let idx_prod: u8 = sb.add(spec.product_name)?
+    let idx_ver: u8 = sb.add(spec.version)?
+    let idx_ser: u8 = sb.add(spec.serial_number)?
+    let idx_sku: u8 = sb.add(spec.sku_number)?
+    let idx_fam: u8 = sb.add(spec.family)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_SYSTEM_INFO)
+    me.buf.push_byte(27u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(idx_mfg)
+    me.buf.push_byte(idx_prod)
+    me.buf.push_byte(idx_ver)
+    me.buf.push_byte(idx_ser)
+    me.buf.push_bytes(spec.uuid.bytes)
+    me.buf.push_byte(spec.wake_up_type)
+    me.buf.push_byte(idx_sku)
+    me.buf.push_byte(idx_fam)
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 2 (Baseboard Information).
+pub fn SmbiosWriter.write_baseboard_info(mut me: SmbiosWriter, spec: BaseboardInfoSpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_mfg: u8 = sb.add(spec.manufacturer)?
+    let idx_prod: u8 = sb.add(spec.product)?
+    let idx_ver: u8 = sb.add(spec.version)?
+    let idx_ser: u8 = sb.add(spec.serial_number)?
+    let idx_asset: u8 = sb.add(spec.asset_tag)?
+    let idx_loc: u8 = sb.add(spec.location_in_chassis)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_BASEBOARD_INFO)
+    me.buf.push_byte(15u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(idx_mfg)
+    me.buf.push_byte(idx_prod)
+    me.buf.push_byte(idx_ver)
+    me.buf.push_byte(idx_ser)
+    me.buf.push_byte(idx_asset)
+    me.buf.push_byte(spec.feature_flags)
+    me.buf.push_byte(idx_loc)
+    me.buf.push_u16_le(spec.chassis_handle)
+    me.buf.push_byte(spec.board_type)
+    me.buf.push_byte(0u8) // 0 contained object handles
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 3 (System Enclosure or Chassis).
+pub fn SmbiosWriter.write_chassis_info(mut me: SmbiosWriter, spec: ChassisInfoSpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_mfg: u8 = sb.add(spec.manufacturer)?
+    let idx_ver: u8 = sb.add(spec.version)?
+    let idx_ser: u8 = sb.add(spec.serial_number)?
+    let idx_asset: u8 = sb.add(spec.asset_tag)?
+    let idx_sku: u8 = sb.add(spec.sku_number)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_CHASSIS_INFO)
+    me.buf.push_byte(22u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(idx_mfg)
+    me.buf.push_byte(spec.chassis_type_raw)
+    me.buf.push_byte(idx_ver)
+    me.buf.push_byte(idx_ser)
+    me.buf.push_byte(idx_asset)
+    me.buf.push_byte(spec.bootup_state)
+    me.buf.push_byte(spec.power_supply_state)
+    me.buf.push_byte(spec.thermal_state)
+    me.buf.push_byte(spec.security_status)
+    me.buf.push_u32_le(spec.oem_defined)
+    me.buf.push_byte(spec.height)
+    me.buf.push_byte(spec.power_cords)
+    me.buf.push_byte(0u8) // contained_element_count
+    me.buf.push_byte(0u8) // contained_element_record_length
+    me.buf.push_byte(idx_sku)
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 4 (Processor Information, SMBIOS 3.6 50-byte formatted section).
+pub fn SmbiosWriter.write_processor_info(mut me: SmbiosWriter, spec: ProcessorInfoSpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_sock: u8 = sb.add(spec.socket_designation)?
+    let idx_mfg: u8 = sb.add(spec.manufacturer)?
+    let idx_ver: u8 = sb.add(spec.version)?
+    let idx_ser: u8 = sb.add(spec.serial_number)?
+    let idx_asset: u8 = sb.add(spec.asset_tag)?
+    let idx_part: u8 = sb.add(spec.part_number)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_PROCESSOR_INFO)
+    me.buf.push_byte(50u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(idx_sock)
+    me.buf.push_byte(spec.processor_type)
+    me.buf.push_byte(spec.family)
+    me.buf.push_byte(idx_mfg)
+    me.buf.push_u64_le(spec.processor_id)
+    me.buf.push_byte(idx_ver)
+    me.buf.push_byte(spec.voltage)
+    me.buf.push_u16_le(spec.external_clock)
+    me.buf.push_u16_le(spec.max_speed)
+    me.buf.push_u16_le(spec.current_speed)
+    me.buf.push_byte(spec.status)
+    me.buf.push_byte(spec.upgrade)
+    me.buf.push_u16_le(spec.l1_cache_handle)
+    me.buf.push_u16_le(spec.l2_cache_handle)
+    me.buf.push_u16_le(spec.l3_cache_handle)
+    me.buf.push_byte(idx_ser)
+    me.buf.push_byte(idx_asset)
+    me.buf.push_byte(idx_part)
+    me.buf.push_byte(spec.core_count)
+    me.buf.push_byte(spec.core_enabled)
+    me.buf.push_byte(spec.thread_count)
+    me.buf.push_u16_le(spec.characteristics)
+    me.buf.push_u16_le(spec.family2)
+    me.buf.push_u16_le(spec.core_count2)
+    me.buf.push_u16_le(spec.core_enabled2)
+    me.buf.push_u16_le(spec.thread_count2)
+    me.buf.push_u16_le(spec.thread_enabled)
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 7 (Cache Information, 27-byte formatted section).
+pub fn SmbiosWriter.write_cache_info(mut me: SmbiosWriter, spec: CacheInfoSpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_sock: u8 = sb.add(spec.socket_designation)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_CACHE_INFO)
+    me.buf.push_byte(27u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(idx_sock)
+    me.buf.push_u16_le(spec.config)
+    me.buf.push_u16_le(spec.max_size)
+    me.buf.push_u16_le(spec.installed_size)
+    me.buf.push_u16_le(spec.supported_sram)
+    me.buf.push_u16_le(spec.current_sram)
+    me.buf.push_byte(spec.cache_speed)
+    me.buf.push_byte(spec.error_correction)
+    me.buf.push_byte(spec.cache_type)
+    me.buf.push_byte(spec.associativity)
+    me.buf.push_u32_le(spec.max_size2)
+    me.buf.push_u32_le(spec.installed_size2)
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 9 (System Slot, 19-byte formatted section with 0 peer groups).
+pub fn SmbiosWriter.write_system_slot(mut me: SmbiosWriter, spec: SystemSlotSpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_des: u8 = sb.add(spec.designation)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_SYSTEM_SLOT)
+    me.buf.push_byte(19u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(idx_des)
+    me.buf.push_byte(spec.slot_type)
+    me.buf.push_byte(spec.data_bus_width)
+    me.buf.push_byte(spec.current_usage)
+    me.buf.push_byte(spec.slot_length)
+    me.buf.push_u16_le(spec.slot_id)
+    me.buf.push_byte(spec.characteristics1)
+    me.buf.push_byte(spec.characteristics2)
+    me.buf.push_u16_le(spec.segment_group)
+    me.buf.push_byte(spec.bus)
+    me.buf.push_byte(spec.device_function)
+    me.buf.push_byte(spec.data_bus_width) // offset 0x11 data_bus_width base
+    me.buf.push_byte(0u8) // offset 0x12 peer_group_count = 0
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 11 (OEM Strings).
+pub fn SmbiosWriter.write_oem_strings(mut me: SmbiosWriter, handle: u16, strings: [str]) fails { SmbiosError } {
+    if strings.len() > 255u64 {
+        fail .TooManyStrings { count: strings.len() }
+    }
+    let body: [u8; 1] = [strings.len().to_u8()]
+    me.write_raw(TYPE_OEM_STRINGS, handle, body, strings)?
+}
+
+/// Emit Type 16 (Physical Memory Array, 23-byte formatted section).
+pub fn SmbiosWriter.write_physical_memory_array(mut me: SmbiosWriter, spec: PhysicalMemoryArraySpec) {
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_PHYSICAL_MEMORY_ARRAY)
+    me.buf.push_byte(23u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(spec.location)
+    me.buf.push_byte(spec.use_kind)
+    me.buf.push_byte(spec.error_correction)
+    me.buf.push_u32_le(spec.max_capacity_kb)
+    me.buf.push_u16_le(spec.error_info_handle)
+    me.buf.push_u16_le(spec.number_of_devices)
+    me.buf.push_u64_le(spec.ext_max_capacity_bytes)
+    me.buf.push_byte(0u8)
+    me.buf.push_byte(0u8)
+    me.record_emitted(start)
+}
+
+/// Emit Type 17 (Memory Device, 40-byte formatted section).
+pub fn SmbiosWriter.write_memory_device(mut me: SmbiosWriter, spec: MemoryDeviceSpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_dev: u8 = sb.add(spec.device_locator)?
+    let idx_bank: u8 = sb.add(spec.bank_locator)?
+    let idx_mfg: u8 = sb.add(spec.manufacturer)?
+    let idx_ser: u8 = sb.add(spec.serial_number)?
+    let idx_asset: u8 = sb.add(spec.asset_tag)?
+    let idx_part: u8 = sb.add(spec.part_number)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_MEMORY_DEVICE)
+    me.buf.push_byte(40u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_u16_le(spec.array_handle)
+    me.buf.push_u16_le(spec.error_info_handle)
+    me.buf.push_u16_le(spec.total_width)
+    me.buf.push_u16_le(spec.data_width)
+    me.buf.push_u16_le(spec.size_raw)
+    me.buf.push_byte(spec.form_factor)
+    me.buf.push_byte(spec.device_set)
+    me.buf.push_byte(idx_dev)
+    me.buf.push_byte(idx_bank)
+    me.buf.push_byte(spec.memory_type)
+    me.buf.push_u16_le(spec.type_detail)
+    me.buf.push_u16_le(spec.speed_mts)
+    me.buf.push_byte(idx_mfg)
+    me.buf.push_byte(idx_ser)
+    me.buf.push_byte(idx_asset)
+    me.buf.push_byte(idx_part)
+    me.buf.push_byte(spec.attributes)
+    me.buf.push_u32_le(spec.extended_size_mb)
+    me.buf.push_u16_le(spec.configured_speed_mts)
+    me.buf.push_u16_le(spec.min_voltage_mv)
+    me.buf.push_u16_le(spec.max_voltage_mv)
+    me.buf.push_u16_le(spec.configured_voltage_mv)
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 19 (Memory Array Mapped Address, 31-byte formatted section).
+pub fn SmbiosWriter.write_memory_array_mapped_addr(mut me: SmbiosWriter, spec: MemoryArrayMappedAddrSpec) {
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_MEMORY_ARRAY_MAPPED_ADDR)
+    me.buf.push_byte(31u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_u32_le(spec.starting_address_kb)
+    me.buf.push_u32_le(spec.ending_address_kb)
+    me.buf.push_u16_le(spec.array_handle)
+    me.buf.push_byte(spec.partition_width)
+    me.buf.push_u64_le(spec.ext_starting_address)
+    me.buf.push_u64_le(spec.ext_ending_address)
+    me.buf.push_byte(0u8)
+    me.buf.push_byte(0u8)
+    me.record_emitted(start)
+}
+
+/// Emit Type 22 (Portable Battery, 26-byte formatted section).
+pub fn SmbiosWriter.write_portable_battery(mut me: SmbiosWriter, spec: PortableBatterySpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_loc: u8 = sb.add(spec.location)?
+    let idx_mfg: u8 = sb.add(spec.manufacturer)?
+    let idx_date: u8 = sb.add(spec.manufacture_date)?
+    let idx_ser: u8 = sb.add(spec.serial_number)?
+    let idx_name: u8 = sb.add(spec.device_name)?
+    let idx_sbds_ver: u8 = sb.add(spec.sbds_version_number)?
+    let idx_sbds_chem: u8 = sb.add(spec.sbds_device_chemistry)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_PORTABLE_BATTERY)
+    me.buf.push_byte(26u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(idx_loc)
+    me.buf.push_byte(idx_mfg)
+    me.buf.push_byte(idx_date)
+    me.buf.push_byte(idx_ser)
+    me.buf.push_byte(idx_name)
+    me.buf.push_byte(spec.device_chemistry)
+    me.buf.push_u16_le(spec.design_capacity)
+    me.buf.push_u16_le(spec.design_voltage_mv)
+    me.buf.push_byte(idx_sbds_ver)
+    me.buf.push_byte(spec.max_error_percent)
+    me.buf.push_u16_le(spec.sbds_serial_number)
+    me.buf.push_u16_le(spec.sbds_manufacture_date)
+    me.buf.push_byte(idx_sbds_chem)
+    me.buf.push_byte(spec.design_capacity_multiplier)
+    me.buf.push_u32_le(spec.oem_specific)
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 32 (System Boot Information, 10 + `status_bytes.len()` formatted, up to 10 status bytes).
+pub fn SmbiosWriter.write_system_boot_info(
+    mut me: SmbiosWriter,
+    handle: u16,
+    status_bytes: [u8],
+) fails { SmbiosError } {
+    if status_bytes.len() == 0u64 || status_bytes.len() > 10u64 {
+        fail .StructureTooLarge { length: 10u64 + status_bytes.len() }
+    }
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_SYSTEM_BOOT_INFO)
+    me.buf.push_byte((10u64 + status_bytes.len()).to_u8())
+    me.buf.push_u16_le(handle)
+    // 6 reserved zero bytes at offsets 0x04..0x0A
+    me.buf.push_byte(0u8)
+    me.buf.push_byte(0u8)
+    me.buf.push_byte(0u8)
+    me.buf.push_byte(0u8)
+    me.buf.push_byte(0u8)
+    me.buf.push_byte(0u8)
+    me.buf.push_bytes(status_bytes)
+    me.buf.push_byte(0u8)
+    me.buf.push_byte(0u8)
+    me.record_emitted(start)
+}
+
+/// Emit Type 38 (IPMI Device Information, 18-byte formatted section).
+pub fn SmbiosWriter.write_ipmi_device(mut me: SmbiosWriter, spec: IpmiDeviceSpec) {
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_IPMI_DEVICE)
+    me.buf.push_byte(18u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(spec.interface_type)
+    me.buf.push_byte(spec.ipmi_spec_revision)
+    me.buf.push_byte(spec.i2c_slave_address)
+    me.buf.push_byte(spec.nv_storage_address)
+    me.buf.push_u64_le(spec.base_address)
+    me.buf.push_byte(spec.base_address_modifier)
+    me.buf.push_byte(spec.interrupt_number)
+    me.buf.push_byte(0u8)
+    me.buf.push_byte(0u8)
+    me.record_emitted(start)
+}
+
+/// Emit Type 41 (Onboard Devices Extended Information, 11-byte formatted section).
+pub fn SmbiosWriter.write_onboard_extended(mut me: SmbiosWriter, spec: OnboardExtendedSpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_des: u8 = sb.add(spec.reference_designation)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_ONBOARD_EXTENDED)
+    me.buf.push_byte(11u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_byte(idx_des)
+    me.buf.push_byte(spec.device_type_raw)
+    me.buf.push_byte(spec.device_type_instance)
+    me.buf.push_u16_le(spec.segment_group)
+    me.buf.push_byte(spec.bus)
+    me.buf.push_byte(spec.device_function)
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 43 (TPM Device, 31-byte formatted section).
+pub fn SmbiosWriter.write_tpm_device(mut me: SmbiosWriter, spec: TpmDeviceSpec) fails { SmbiosError } {
+    let sb: StrSectionBuilder = StrSectionBuilder.new()
+    let idx_desc: u8 = sb.add(spec.description)?
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_TPM_DEVICE)
+    me.buf.push_byte(31u8)
+    me.buf.push_u16_le(spec.handle)
+    me.buf.push_bytes(spec.vendor_id)
+    me.buf.push_byte(spec.major_spec_version)
+    me.buf.push_byte(spec.minor_spec_version)
+    me.buf.push_u32_le(spec.firmware_version_1)
+    me.buf.push_u32_le(spec.firmware_version_2)
+    me.buf.push_byte(idx_desc)
+    me.buf.push_u64_le(spec.characteristics)
+    me.buf.push_u32_le(spec.oem_defined)
+    sb.finish_into(mut me.buf)
+    me.record_emitted(start)
+}
+
+/// Emit Type 127 (End-of-Table, 4-byte header + `\0\0`).
+pub fn SmbiosWriter.write_end_of_table(mut me: SmbiosWriter, handle: u16) {
+    let start: u64 = me.buf.len()
+    me.buf.push_byte(TYPE_END_OF_TABLE)
+    me.buf.push_byte(4u8)
+    me.buf.push_u16_le(handle)
+    me.buf.push_byte(0u8)
+    me.buf.push_byte(0u8)
+    me.record_emitted(start)
+}
+
+/// Build a matching 32-bit Entry Point (`_SM_` / `_DMI_`) for the current table.
+pub fn SmbiosWriter.build_entry_point32(
+    me: SmbiosWriter,
+    major: u8,
+    minor: u8,
+    table_address: u32,
+) -> SmbiosEntryPoint32 fails { SmbiosError } {
+    let tbl_len: u64 = me.buf.len()
+    if tbl_len > 0xFFFFu64 {
+        fail .StructureTooLarge { length: tbl_len }
+    }
+    SmbiosEntryPoint32.new(
+        major,
+        minor,
+        me.max_struct_size,
+        tbl_len.to_u16(),
+        table_address,
+        me.struct_count,
+    )
+}
+
+/// Build a matching 64-bit Entry Point (`_SM3_`) for the current table.
+pub fn SmbiosWriter.build_entry_point64(
+    me: SmbiosWriter,
+    major: u8,
+    minor: u8,
+    docrev: u8,
+    table_address: u64,
+) -> SmbiosEntryPoint64 fails { SmbiosError } {
+    let tbl_len: u64 = me.buf.len()
+    if tbl_len > 0xFFFF_FFFFu64 {
+        fail .StructureTooLarge { length: tbl_len }
+    }
+    SmbiosEntryPoint64.new(major, minor, docrev, tbl_len.to_u32(), table_address)
+}
+
+/// Encode the matching checksummed 31-byte 32-bit Entry Point (`_SM_`) for the current table.
+pub fn SmbiosWriter.encode_entry_point32(
+    me: SmbiosWriter,
+    major: u8,
+    minor: u8,
+    table_address: u32,
+) -> [u8; 31] fails { SmbiosError } {
+    let ep: SmbiosEntryPoint32 = me.build_entry_point32(major, minor, table_address)?
+    ep.encode_to_array()
+}
+
+/// Encode the matching checksummed 24-byte 64-bit Entry Point (`_SM3_`) for the current table.
+pub fn SmbiosWriter.encode_entry_point64(
+    me: SmbiosWriter,
+    major: u8,
+    minor: u8,
+    docrev: u8,
+    table_address: u64,
+) -> [u8; 24] fails { SmbiosError } {
+    let ep: SmbiosEntryPoint64 = me.build_entry_point64(major, minor, docrev, table_address)?
+    ep.encode_to_array()
+}
+
+/// Borrow the accumulated SMBIOS Structure Table bytes.
+@inline(always)
+pub fn SmbiosWriter.view_bytes(me: SmbiosWriter) -> [u8] {
+    me.buf.view_of()
+}
+
+/// Consume the writer and return the accumulated SMBIOS Structure Table bytes.
+pub fn SmbiosWriter.into_vec(move me: SmbiosWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move me.buf)
+}

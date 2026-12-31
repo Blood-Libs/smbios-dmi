@@ -1,0 +1,454 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for every read path
+/// (`parse_entry_point`, `SmbiosTableView`, `StructureIter`, `StringTableView`,
+/// all typed views Types 0..43 + 127, `format_uuid_into`, `scan_smbios_summary`),
+/// plus `std.Tape` property tests and zero-trap / loop-termination fuzzing.
+namespace smbios_dmi
+
+// ---------------------------------------------------------------------------
+// Helper Building a Realistic 27-Structure SMBIOS 3.6 Server Table
+// ---------------------------------------------------------------------------
+
+priv fn build_full_server_smbios() -> ([u8; 31], [u8; 24], Vec<u8>) fails { SmbiosError } {
+    let w: SmbiosWriter = SmbiosWriter.with_capacity(2048u64)
+    w.write_bios_info(BiosInfoSpec {
+        handle: 0x0000u16,
+        vendor: "American Megatrends International, LLC.",
+        version: "3.2b",
+        release_date: "07/14/2026",
+        rom_size_raw: 0xFFu8,
+        characteristics: 0x0000_0000_0008_0890u64,
+        characteristics_ext1: 0x03u8,
+        characteristics_ext2: 0x0Du8,
+        major_release: 3u8,
+        minor_release: 2u8,
+        ec_major_release: 1u8,
+        ec_minor_release: 10u8,
+        extended_rom_size_raw: 0x0020u16,
+    })?
+    w.write_system_info(SystemInfoSpec {
+        handle: 0x0001u16,
+        manufacturer: "Supermicro",
+        product_name: "AS-2125HS-TNR",
+        version: "1.0",
+        serial_number: "S2026-0001",
+        uuid: SystemUuid {
+            bytes: [
+                0x33u8, 0x22u8, 0x11u8, 0x00u8,
+                0x55u8, 0x44u8, 0x77u8, 0x66u8,
+                0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8,
+            ],
+        },
+        wake_up_type: 0x06u8,
+        sku_number: "SKU-2125",
+        family: "Hyper-2U",
+    })?
+    w.write_baseboard_info(BaseboardInfoSpec {
+        handle: 0x0002u16,
+        manufacturer: "Supermicro",
+        product: "H13DSH",
+        version: "1.02",
+        serial_number: "MB-0001",
+        asset_tag: "AT-MB-1",
+        location_in_chassis: "Main",
+    })?
+    w.write_chassis_info(ChassisInfoSpec {
+        handle: 0x0003u16,
+        manufacturer: "Supermicro",
+        chassis_type_raw: 0x97u8,
+        version: "CSE-216",
+        serial_number: "CH-0001",
+        asset_tag: "AT-CH-1",
+        sku_number: "SKU-CH-2U",
+    })?
+    w.write_processor_info(ProcessorInfoSpec {
+        handle: 0x0004u16,
+        socket_designation: "P0",
+        manufacturer: "AMD",
+        processor_id: 0x178B_FBFF_00A1_0F11u64,
+        version: "AMD EPYC 9654",
+        l1_cache_handle: 0x0007u16,
+        l2_cache_handle: 0x0008u16,
+        l3_cache_handle: 0x0009u16,
+        serial_number: "CPU0",
+        asset_tag: "AT-CPU0",
+        part_number: "EPYC9654",
+        core_count: 96u8,
+        core_enabled: 96u8,
+        thread_count: 192u8,
+        core_count2: 96u16,
+        core_enabled2: 96u16,
+        thread_count2: 192u16,
+        thread_enabled: 192u16,
+    })?
+    w.write_processor_info(ProcessorInfoSpec {
+        handle: 0x0005u16,
+        socket_designation: "P1",
+        manufacturer: "AMD",
+        processor_id: 0x178B_FBFF_00A1_0F12u64,
+        version: "AMD EPYC 9965",
+        core_count: 0xFFu8,
+        core_enabled: 0xFFu8,
+        thread_count: 0xFFu8,
+        core_count2: 288u16,
+        core_enabled2: 288u16,
+        thread_count2: 576u16,
+        thread_enabled: 576u16,
+    })?
+    w.write_cache_info(CacheInfoSpec { handle: 0x0007u16, socket_designation: "L1", config: 0x0180u16, max_size: 6144u16, installed_size: 6144u16 })?
+    w.write_cache_info(CacheInfoSpec { handle: 0x0008u16, socket_designation: "L2", config: 0x0181u16, max_size: 0x8000u16 | 1536u16, installed_size: 0x8000u16 | 1536u16 })?
+    w.write_cache_info(CacheInfoSpec { handle: 0x0009u16, socket_designation: "L3", config: 0x0182u16, max_size: 0xFFFFu16, installed_size: 0xFFFFu16, max_size2: 0x8000_0000u32 | 6144u32, installed_size2: 0x8000_0000u32 | 6144u32 })?
+    w.write_system_slot(SystemSlotSpec { handle: 0x000Au16, designation: "PCIE1", bus: 0x20u8, device_function: 0x08u8 })?
+    w.write_oem_strings(0x000Bu16, ["OEM-REV=3.6", "BUILD=PROD", "RACK=B12"])?
+    w.write_physical_memory_array(PhysicalMemoryArraySpec { handle: 0x0010u16, max_capacity_kb: 0x8000_0000u32, number_of_devices: 8u16, ext_max_capacity_bytes: 2_199_023_255_552u64 })
+    w.write_memory_device(MemoryDeviceSpec { handle: 0x0011u16, device_locator: "DIMMA1", bank_locator: "NODE0", manufacturer: "Samsung", serial_number: "SN1", asset_tag: "AT1", part_number: "M321R8GA0BB0" })?
+    w.write_memory_array_mapped_addr(MemoryArrayMappedAddrSpec { handle: 0x0013u16, ext_starting_address: 0u64, ext_ending_address: 68_719_476_735u64 })
+    w.write_portable_battery(PortableBatterySpec { handle: 0x0016u16, location: "BBU", manufacturer: "Broadcom", device_name: "CVPM05", design_capacity: 5000u16, design_voltage_mv: 4800u16 })?
+    w.write_system_boot_info(0x0020u16, [0u8, 0u8, 0u8, 0u8])?
+    w.write_ipmi_device(IpmiDeviceSpec { handle: 0x0026u16 })
+    w.write_onboard_extended(OnboardExtendedSpec { handle: 0x0029u16, reference_designation: "OCP-NIC0", bus: 0x81u8, device_function: 0x00u8 })?
+    w.write_tpm_device(TpmDeviceSpec { handle: 0x002Bu16, description: "SLB9672 TPM 2.0" })?
+    w.write_end_of_table(0x007Fu16)
+
+    let ep32: [u8; 31] = w.encode_entry_point32(3u8, 6u8, 0x000F_0000u32)?
+    let ep64: [u8; 24] = w.encode_entry_point64(3u8, 6u8, 0u8, 0x7E00_0000u64)?
+    (ep32, ep64, w.into_vec())
+}
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_entry_points_and_uuid(ep32_raw: [u8], ep64_raw: [u8], uuid: SystemUuid) -> u64 fails { SmbiosError } {
+    let e1: SmbiosEntryPoint = parse_entry_point(ep32_raw)?
+    let e2: SmbiosEntryPoint = parse_entry_point(ep64_raw)?
+    let re32: [u8; 31] = match e1 {
+        .V32(v) => v.encode_to_array(),
+        .V64(_) => [0u8; 31],
+    }
+    let re64: [u8; 24] = match e2 {
+        .V64(v) => v.encode_to_array(),
+        .V32(_) => [0u8; 24],
+    }
+    let uuid_buf: [u8; 36] = [0u8; 36]
+    let n: u64 = uuid.format_uuid_into(mut uuid_buf)?
+    let arr: [u8; 36] = uuid.format_uuid_array()
+    e1.table_max_size().to_u64()
+        + e2.table_address()
+        + re32[4u64].to_u64()
+        + re64[5u64].to_u64()
+        + n
+        + uuid_buf[0u64].to_u64()
+        + arr[35u64].to_u64()
+}
+
+test "budget_zero_alloc_entry_points_and_format_uuid_into" {
+    let (ep32, ep64, _) = build_full_server_smbios()?
+    let uuid: SystemUuid = SystemUuid {
+        bytes: [
+            0x33u8, 0x22u8, 0x11u8, 0x00u8,
+            0x55u8, 0x44u8, 0x77u8, 0x66u8,
+            0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8,
+        ],
+    }
+    let acc: u64 = zero_alloc_entry_points_and_uuid(ep32, ep64, uuid)?
+    assert acc != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_table_typed_walk(ep64_raw: [u8], table_raw: [u8]) -> (u64, SmbiosSummary) fails { SmbiosError } {
+    let ep: SmbiosEntryPoint64 = SmbiosEntryPoint64.parse(ep64_raw)?
+    let tbl: SmbiosTableView = SmbiosTableView.from_entry_point64(ep, table_raw)
+    let acc: u64 = 0u64
+    let uuid_buf: [u8; 36] = [0u8; 36]
+
+    let it: StructureIter = tbl.iter()
+    loop {
+        let .Some(raw) = it.next() else { break }
+        acc += raw.struct_type().to_u64() + raw.handle().to_u64()
+        // Walk all strings via zero-alloc StringIter
+        let sit: StringIter = raw.strings.iter()
+        loop {
+            let .Some(s) = sit.next() else { break }
+            acc += s.len()
+        }
+        match raw.to_typed() {
+            .BiosInfo(b) => {
+                acc += (b.effective_rom_size_bytes() ?? 0u64) + (b.characteristics() ?? 0u64)
+                if b.vendor() is .Some(v) { acc += v.len() }
+            }
+            .SystemInfo(s) => {
+                if s.uuid() is .Some(u) {
+                    let _ = u.format_uuid_into(mut uuid_buf)?
+                    acc += u.time_low().to_u64() + uuid_buf[8u64].to_u64()
+                }
+                if s.product_name() is .Some(p) { acc += p.len() }
+            }
+            .BaseboardInfo(bb) => {
+                acc += (bb.chassis_handle() ?? 0u16).to_u64()
+            }
+            .ChassisInfo(ch) => {
+                acc += (ch.height() ?? 0u8).to_u64() + (ch.power_cords() ?? 0u8).to_u64()
+            }
+            .ProcessorInfo(cpu) => {
+                acc += (cpu.effective_core_count() ?? 0u16).to_u64()
+                    + (cpu.effective_thread_count() ?? 0u16).to_u64()
+                    + (cpu.processor_id() ?? 0u64)
+            }
+            .CacheInfo(c) => {
+                acc += (c.effective_installed_size_kb() ?? 0u64)
+            }
+            .SystemSlot(sl) => {
+                acc += (sl.bus() ?? 0u8).to_u64() + (sl.pci_device() ?? 0u8).to_u64()
+            }
+            .OemStrings(oem) => {
+                acc += (oem.count() ?? 0u8).to_u64()
+                if oem.get_string(1u8) is .Some(s1) { acc += s1.len() }
+            }
+            .PhysicalMemoryArray(ma) => {
+                acc += (ma.effective_max_capacity_bytes() ?? 0u64)
+            }
+            .MemoryDevice(d) => {
+                acc += (d.size_mb() ?? 0u64) + (d.effective_speed_mts() ?? 0u32).to_u64()
+            }
+            .MemoryArrayMappedAddr(mm) => {
+                acc += (mm.effective_ending_address_bytes() ?? 0u64)
+            }
+            .PortableBattery(bat) => {
+                acc += (bat.effective_design_capacity_mwh() ?? 0u64)
+            }
+            .SystemBootInfo(sb) => {
+                if sb.boot_status_bytes() is .Some(bs) { acc += bs.len() }
+            }
+            .IpmiDevice(ipmi) => {
+                acc += (ipmi.base_address() ?? 0u64)
+            }
+            .OnboardExtended(ob) => {
+                acc += (ob.bus() ?? 0u8).to_u64() + (ob.pci_device() ?? 0u8).to_u64()
+            }
+            .TpmDevice(tpm) => {
+                acc += (tpm.firmware_version_1() ?? 0u32).to_u64() + (tpm.characteristics() ?? 0u64)
+            }
+            .EndOfTable(_) => {
+                acc += 127u64
+            }
+            _ => {}
+        }
+    }
+
+    let summary: SmbiosSummary = scan_smbios_summary(table_raw)
+    (acc, summary)
+}
+
+test "budget_zero_alloc_full_table_all_types_and_summary" {
+    let (_, ep64, tbl) = build_full_server_smbios()?
+    let (acc, sum) = zero_alloc_full_table_typed_walk(ep64, tbl.view_of())?
+    assert acc != 0u64
+    assert sum.total_structures == 20u32
+    assert sum.total_cores == 384u32 // 96 + 288
+    assert sum.total_threads == 768u32 // 192 + 576
+    assert sum.total_memory_mb == 65536u64
+    assert sum.has_bios && sum.has_system && sum.has_baseboard && sum.has_chassis && sum.has_tpm && sum.has_end_of_table
+}
+
+// ---------------------------------------------------------------------------
+// 2. Property Tests (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+test "property_entry_point32_and_64_encode_parse_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let maj: u8 = (2u64 + t.pick(3u64)).to_u8()
+        let min: u8 = t.pick(10u64).to_u8()
+        let doc: u8 = t.pick(4u64).to_u8()
+        let max_sz: u16 = (16u64 + t.pick(500u64)).to_u16()
+        let tbl_len: u16 = (64u64 + t.pick(32000u64)).to_u16()
+        let addr32: u32 = (t.pick(0x1_0000_0000u64)).to_u32()
+        let sc: u16 = (1u64 + t.pick(512u64)).to_u16()
+
+        let ep32: SmbiosEntryPoint32 = SmbiosEntryPoint32.new(maj, min, max_sz, tbl_len, addr32, sc)
+        let b32: [u8; 31] = ep32.encode_to_array()
+        let p32: SmbiosEntryPoint = parse_entry_point(b32)?
+        assert !p32.is_64bit()
+        assert p32.version() == SmbiosVersion.new(maj, min, 0u8)
+        assert p32.table_max_size() == tbl_len.to_u32()
+        assert p32.table_address() == addr32.to_u64()
+
+        let addr64: u64 = (t.pick(0x1_0000_0000u64) << 16u64) | t.pick(65536u64)
+        let max64: u32 = (64u64 + t.pick(1_000_000u64)).to_u32()
+        let ep64: SmbiosEntryPoint64 = SmbiosEntryPoint64.new(maj, min, doc, max64, addr64)
+        let b64: [u8; 24] = ep64.encode_to_array()
+        let p64: SmbiosEntryPoint = parse_entry_point(b64)?
+        assert p64.is_64bit()
+        assert p64.version() == SmbiosVersion.new(maj, min, doc)
+        assert p64.table_max_size() == max64
+        assert p64.table_address() == addr64
+    }
+}
+
+test "property_system_uuid_format_invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let bytes: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            bytes[i] = t.pick(256u64).to_u8()
+            i += 1u64
+        }
+        let u: SystemUuid = SystemUuid { bytes }
+        let out: [u8; 36] = u.format_uuid_array()
+        // Hyphens at exact RFC 4122 positions 8, 13, 18, 23
+        assert out[8u64] == 0x2Du8 && out[13u64] == 0x2Du8 && out[18u64] == 0x2Du8 && out[23u64] == 0x2Du8
+        // Every non-hyphen byte is lowercase hex ('0'..'9' or 'a'..'f')
+        let k: u64 = 0u64
+        while k < 36u64 {
+            if k != 8u64 && k != 13u64 && k != 18u64 && k != 23u64 {
+                let c: u8 = out[k]
+                let is_hex: bool = (c >= 0x30u8 && c <= 0x39u8) || (c >= 0x61u8 && c <= 0x66u8)
+                assert is_hex
+            }
+            k += 1u64
+        }
+    }
+}
+
+test "property_writer_multi_dimm_multi_cpu_summary_exact" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let n_cpus: u64 = 1u64 + t.pick(4u64)
+        let n_dimms: u64 = 1u64 + t.pick(8u64)
+        let w: SmbiosWriter = SmbiosWriter.new()
+        let exp_cores: u32 = 0u32
+        let exp_threads: u32 = 0u32
+        let exp_mem_mb: u64 = 0u64
+        let exp_pop_dimms: u16 = 0u16
+
+        let ci: u64 = 0u64
+        while ci < n_cpus {
+            let large: bool = t.pick(2u64) == 1u64
+            let cores: u16 = if large { (256u64 + t.pick(128u64)).to_u16() } else { (4u64 + t.pick(124u64)).to_u16() }
+            let threads: u16 = cores * 2u16
+            let c1: u8 = if cores >= 256u16 { 0xFFu8 } else { cores.to_u8() }
+            let t1: u8 = if threads >= 256u16 { 0xFFu8 } else { threads.to_u8() }
+            w.write_processor_info(ProcessorInfoSpec {
+                handle: (0x0010u64 + ci).to_u16(),
+                socket_designation: "CPU",
+                status: 0x41u8,
+                core_count: c1,
+                core_enabled: c1,
+                thread_count: t1,
+                core_count2: cores,
+                core_enabled2: cores,
+                thread_count2: threads,
+                thread_enabled: threads,
+            })?
+            exp_cores += cores.to_u32()
+            exp_threads += threads.to_u32()
+            ci += 1u64
+        }
+
+        let di: u64 = 0u64
+        while di < n_dimms {
+            let mode: u64 = t.pick(3u64)
+            if mode == 0u64 {
+                w.write_memory_device(MemoryDeviceSpec {
+                    handle: (0x0020u64 + di).to_u16(),
+                    size_raw: 0u16,
+                    extended_size_mb: 0u32,
+                })?
+            } else if mode == 1u64 {
+                let mb: u16 = (4096u64 * (1u64 + t.pick(4u64))).to_u16()
+                w.write_memory_device(MemoryDeviceSpec {
+                    handle: (0x0020u64 + di).to_u16(),
+                    size_raw: mb,
+                    extended_size_mb: 0u32,
+                })?
+                exp_mem_mb += mb.to_u64()
+                exp_pop_dimms += 1u16
+            } else {
+                let mb_ext: u32 = (65536u64 * (1u64 + t.pick(4u64))).to_u32()
+                w.write_memory_device(MemoryDeviceSpec {
+                    handle: (0x0020u64 + di).to_u16(),
+                    size_raw: 0x7FFFu16,
+                    extended_size_mb: mb_ext,
+                })?
+                exp_mem_mb += mb_ext.to_u64()
+                exp_pop_dimms += 1u16
+            }
+            di += 1u64
+        }
+
+        w.write_end_of_table(0x007Fu16)
+        let bytes: Vec<u8> = w.into_vec()
+        let sum: SmbiosSummary = scan_smbios_summary(bytes.view_of())
+        assert sum.processor_count == n_cpus.to_u16()
+        assert sum.total_cores == exp_cores
+        assert sum.total_threads == exp_threads
+        assert sum.memory_device_count == n_dimms.to_u16()
+        assert sum.populated_dimm_count == exp_pop_dimms
+        assert sum.total_memory_mb == exp_mem_mb
+        assert sum.has_end_of_table
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap & Loop-Termination Fuzzing (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+test "fuzz_zero_traps_arbitrary_bytes_entry_points_and_tables" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let lim: SmbiosLimits = SmbiosLimits { max_structures: 256u32 }
+    for _ in 0u64..48u64 {
+        let len: u64 = t.pick(320u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let sl: [u8] = buf.view_of()
+        let _ = try { parse_entry_point(sl)? }
+        let _ = try { SmbiosEntryPoint32.parse(sl)? }
+        let _ = try { SmbiosEntryPoint64.parse(sl)? }
+        let tbl: SmbiosTableView = SmbiosTableView.with_limits(sl, .None, lim)
+        let _ = tbl.scan_summary()
+        let it: StructureIter = tbl.iter()
+        loop {
+            let .Some(st) = it.next() else { break }
+            let _ = st.to_typed()
+            let _ = st.strings.get_string(t.pick(16u64).to_u8())
+        }
+    }
+}
+
+test "fuzz_zero_traps_mutated_and_truncated_server_smbios" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let (ep32, ep64, base_tbl) = build_full_server_smbios()?
+    let lim: SmbiosLimits = SmbiosLimits { max_structures: 128u32 }
+
+    for _ in 0u64..48u64 {
+        let m: Vec<u8> = base_tbl.clone()
+        let flips: u64 = 1u64 + t.pick(10u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let pos: u64 = t.pick(m.len())
+            m[pos] = t.pick(256u64).to_u8()
+            f += 1u64
+        }
+        let cut: u64 = t.pick(m.len() + 1u64)
+        let sl: [u8] = m.view_of()[0u64..cut]
+        let tbl: SmbiosTableView = SmbiosTableView.with_limits(sl, .None, lim)
+        let _ = tbl.scan_summary()
+
+        // Also mutate entry points
+        let m32: [u8; 31] = ep32
+        m32[t.pick(31u64)] = t.pick(256u64).to_u8()
+        let _ = try { parse_entry_point(m32)? }
+
+        let m64: [u8; 24] = ep64
+        m64[t.pick(24u64)] = t.pick(256u64).to_u8()
+        let _ = try { parse_entry_point(m64)? }
+    }
+}

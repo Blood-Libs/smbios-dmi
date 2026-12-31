@@ -1,0 +1,208 @@
+/// Zero-allocation error taxonomy (`SmbiosError`), DMTF DSP0134 wire constants,
+/// `SmbiosVersion`, `SmbiosLimits`, mod-256 checksum helpers, and little-endian
+/// scalar readers shared across `smbios_dmi`.
+namespace smbios_dmi
+
+// ---------------------------------------------------------------------------
+// DMTF SMBIOS (DSP0134) Wire Constants
+// ---------------------------------------------------------------------------
+
+/// Minimum byte length of a 32-bit SMBIOS 2.1+ Entry Point Structure (`_SM_`).
+pub const SMBIOS32_MIN_LEN: u64 = 31u64
+/// Minimum legal `entry_point_length` field in a 32-bit EPS (SMBIOS 2.1 errata allowed `0x1E`, 2.2+ uses `0x1F`).
+pub const SMBIOS32_MIN_DECLARED_LEN: u8 = 30u8
+/// Offset of the Intermediate Anchor String (`_DMI_`) inside a 32-bit EPS.
+pub const SMBIOS32_IEPS_OFFSET: u64 = 16u64
+/// Byte length covered by the Intermediate Entry Point checksum (`0x10..0x1F`).
+pub const SMBIOS32_IEPS_LEN: u64 = 15u64
+/// Offset of the primary EPS checksum byte inside a 32-bit EPS.
+pub const SMBIOS32_CHECKSUM_OFFSET: u64 = 4u64
+/// Offset of the intermediate IEPS checksum byte inside a 32-bit EPS.
+pub const SMBIOS32_IEPS_CHECKSUM_OFFSET: u64 = 21u64
+
+/// Minimum byte length of a 64-bit SMBIOS 3.0+ Entry Point Structure (`_SM3_`).
+pub const SMBIOS64_MIN_LEN: u64 = 24u64
+/// Offset of the primary EPS checksum byte inside a 64-bit EPS.
+pub const SMBIOS64_CHECKSUM_OFFSET: u64 = 5u64
+
+/// Fixed byte length of every SMBIOS structure header (`type: u8`, `length: u8`, `handle: u16`).
+pub const SMBIOS_HEADER_LEN: u64 = 4u64
+/// Minimum total byte length of any SMBIOS structure (`4`B header + `2`B `\0\0` string terminator).
+pub const SMBIOS_MIN_STRUCT_LEN: u64 = 6u64
+/// Fixed byte length of a formatted RFC 4122 SMBIOS UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub const SMBIOS_UUID_STR_LEN: u64 = 36u64
+
+/// Standard SMBIOS Structure Type identifiers (DSP0134).
+pub const TYPE_BIOS_INFO: u8 = 0u8
+pub const TYPE_SYSTEM_INFO: u8 = 1u8
+pub const TYPE_BASEBOARD_INFO: u8 = 2u8
+pub const TYPE_CHASSIS_INFO: u8 = 3u8
+pub const TYPE_PROCESSOR_INFO: u8 = 4u8
+pub const TYPE_CACHE_INFO: u8 = 7u8
+pub const TYPE_SYSTEM_SLOT: u8 = 9u8
+pub const TYPE_OEM_STRINGS: u8 = 11u8
+pub const TYPE_PHYSICAL_MEMORY_ARRAY: u8 = 16u8
+pub const TYPE_MEMORY_DEVICE: u8 = 17u8
+pub const TYPE_MEMORY_ARRAY_MAPPED_ADDR: u8 = 19u8
+pub const TYPE_PORTABLE_BATTERY: u8 = 22u8
+pub const TYPE_SYSTEM_BOOT_INFO: u8 = 32u8
+pub const TYPE_IPMI_DEVICE: u8 = 38u8
+pub const TYPE_ONBOARD_EXTENDED: u8 = 41u8
+pub const TYPE_TPM_DEVICE: u8 = 43u8
+pub const TYPE_INACTIVE: u8 = 126u8
+pub const TYPE_END_OF_TABLE: u8 = 127u8
+
+/// Default maximum structures visited when scanning untrusted tables.
+pub const DEFAULT_MAX_STRUCTURES: u32 = 16_384u32
+
+// ---------------------------------------------------------------------------
+// Core Descriptors & Limits
+// ---------------------------------------------------------------------------
+
+/// DMTF SMBIOS specification version (`major.minor.docrev`).
+@derive(Copy, Eq, Show)
+pub struct SmbiosVersion {
+    pub major: u8,
+    pub minor: u8,
+    pub docrev: u8,
+}
+
+/// Construct a new `SmbiosVersion`.
+@inline(always)
+pub fn SmbiosVersion.new(major: u8, minor: u8, docrev: u8) -> SmbiosVersion {
+    SmbiosVersion { major, minor, docrev }
+}
+
+/// Returns `true` if `v` is greater than or equal to `major.minor`.
+@inline(always)
+pub fn SmbiosVersion.at_least(v: SmbiosVersion, major: u8, minor: u8) -> bool {
+    if v.major != major {
+        v.major > major
+    } else {
+        v.minor >= minor
+    }
+}
+
+/// Resource bounds for scanning untrusted SMBIOS tables.
+@derive(Copy, Eq, Show)
+pub struct SmbiosLimits {
+    pub max_structures: u32 = DEFAULT_MAX_STRUCTURES,
+}
+
+/// Conservative default `SmbiosLimits`.
+@inline(always)
+pub fn SmbiosLimits.default() -> SmbiosLimits {
+    SmbiosLimits {}
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Comprehensive `@derive(Copy, Eq, Show)` error type for SMBIOS Entry Point
+/// decoding, table scanning, string lookup, UUID formatting, and writing.
+@derive(Copy, Eq, Show)
+pub enum SmbiosError {
+    /// Input buffer ended before the required number of bytes was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Primary Entry Point anchor matched neither `_SM_` nor `_SM3_`.
+    InvalidAnchor
+    /// Intermediate anchor at offset `0x10` of a 32-bit Entry Point was not `_DMI_`.
+    InvalidIntermediateAnchor
+    /// Declared `entry_point_length` was smaller than the spec minimum or exceeded buffer bounds.
+    InvalidEntryPointLength { pub length: u8, pub min_length: u8 }
+    /// Primary Entry Point mod-256 byte sum was non-zero.
+    InvalidChecksum { pub sum: u8 }
+    /// Intermediate Entry Point (`_DMI_`, 15 bytes) mod-256 byte sum was non-zero.
+    InvalidIntermediateChecksum { pub sum: u8 }
+    /// Structure header reported `length < 4` or `length` exceeded remaining table bytes.
+    InvalidStructureHeader { pub length: u8 }
+    /// Structure string section lacked the mandatory `\0\0` terminator before EOF.
+    UnterminatedStringTable { pub offset: u64 }
+    /// 1-based string index exceeded the number of strings in the structure's string table.
+    InvalidStringIndex { pub index: u8 }
+    /// String payload contained invalid UTF-8 bytes.
+    InvalidUtf8
+    /// Typed structure view constructor received a structure with a different `struct_type`.
+    TypeMismatch { pub expected: u8, pub actual: u8 }
+    /// Caller-provided destination slice was too small (e.g. `< 36` bytes for UUID formatting).
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Formatted structure length exceeded the SMBIOS 8-bit header length field (`255` bytes) or was `< 4`.
+    StructureTooLarge { pub length: u64 }
+    /// Writer received more than `255` strings for a single SMBIOS structure.
+    TooManyStrings { pub count: u64 }
+    /// Writer received an empty string or a string containing an embedded NUL (`0x00`) byte.
+    InvalidStringPayload
+    /// Table iteration exceeded `SmbiosLimits.max_structures`.
+    StructureLimitExceeded { pub count: u32, pub max: u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Mod-256 Checksum & Little-Endian Helpers
+// ---------------------------------------------------------------------------
+
+/// Compute the wrapping mod-256 sum of every byte in `data`.
+@inline(always)
+@overflow(wrap)
+pub fn checksum_sum_u8(data: [u8]) -> u8 {
+    let sum: u8 = 0u8
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        sum = sum + data[i]
+        i += 1u64
+    }
+    sum
+}
+
+/// Returns `true` iff the wrapping mod-256 sum of `data` is `0x00`.
+@inline(always)
+pub fn verify_checksum(data: [u8]) -> bool {
+    checksum_sum_u8(data) == 0u8
+}
+
+/// Compute the checksum byte that makes the wrapping mod-256 sum of `data` equal
+/// `0x00`, excluding the byte currently stored at `checksum_offset`.
+@overflow(wrap)
+pub fn compute_checksum_byte(data: [u8], checksum_offset: u64) -> u8 {
+    let sum: u8 = 0u8
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        if i != checksum_offset {
+            sum = sum + data[i]
+        }
+        i += 1u64
+    }
+    0u8 - sum
+}
+
+/// Safe bounds-checked Little-Endian `u16` load.
+@inline(always)
+pub fn read_u16_le(data: [u8], at: u64) -> Option<u16> {
+    if at + 2u64 <= data.len() {
+        .Some(std.bytes.load_u16_le(data, at))
+    } else {
+        .None
+    }
+}
+
+/// Safe bounds-checked Little-Endian `u32` load.
+@inline(always)
+pub fn read_u32_le(data: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 <= data.len() {
+        .Some(std.bytes.load_u32_le(data, at))
+    } else {
+        .None
+    }
+}
+
+/// Safe bounds-checked Little-Endian `u64` load.
+@inline(always)
+pub fn read_u64_le(data: [u8], at: u64) -> Option<u64> {
+    if at + 8u64 <= data.len() {
+        .Some(std.bytes.load_u64_le(data, at))
+    } else {
+        .None
+    }
+}

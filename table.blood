@@ -1,0 +1,567 @@
+/// Zero-allocation SMBIOS Structure Table & String Table views (`SmbiosHeader`,
+/// `StringTableView`, `StringIter`, `RawStructureView`, `SmbiosTableView`, and
+/// loop-safe `StructureIter`). All types are `@derive(Copy)` and perform `0`
+/// heap allocations.
+namespace smbios_dmi
+
+// ---------------------------------------------------------------------------
+// 4-Byte SMBIOS Structure Header
+// ---------------------------------------------------------------------------
+
+/// Fixed 4-byte header beginning every SMBIOS structure (DSP0134 Section 6.1.2).
+@derive(Copy, Eq, Show)
+pub struct SmbiosHeader {
+    /// Structure type identifier (`0..=127` DMTF-defined, `128..=255` OEM).
+    pub struct_type: u8,
+    /// Length of the formatted section (including this 4-byte header), in bytes.
+    pub length: u8,
+    /// Unique 16-bit handle identifying this structure instance within the table.
+    pub handle: u16,
+}
+
+/// Parse a 4-byte SMBIOS structure header from the front of `data`.
+@inline(always)
+pub fn SmbiosHeader.parse(data: [u8]) -> SmbiosHeader fails { SmbiosError } {
+    if data.len() < SMBIOS_HEADER_LEN {
+        fail .Truncated { needed: SMBIOS_HEADER_LEN, available: data.len() }
+    }
+    let length: u8 = data[1u64]
+    if length < 4u8 {
+        fail .InvalidStructureHeader { length }
+    }
+    SmbiosHeader {
+        struct_type: data[0u64],
+        length,
+        handle: std.bytes.load_u16_le(data, 2u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Unformatted String Table View (`\0`-separated, 1-based lookup)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view over the unformatted string section of an SMBIOS structure
+/// (excluding the terminating `\0\0` pair).
+///
+/// Per DSP0134 Section 6.1.3:
+/// - Index `0` references no string (resolves to empty slice `[]`).
+/// - Indices `1..=N` resolve to the 1-based NUL-separated strings.
+@derive(Copy)
+pub struct StringTableView {
+    priv data: [u8],
+}
+
+/// Construct a `StringTableView` directly from the raw string section slice
+/// (without the trailing `\0\0` terminator).
+@inline(always)
+pub fn StringTableView.from_section(data: [u8]) -> StringTableView {
+    StringTableView { data }
+}
+
+/// Returns `true` if the structure contains no strings.
+@inline(always)
+pub fn StringTableView.is_empty(me: StringTableView) -> bool {
+    me.data.len() == 0u64
+}
+
+/// Return the underlying raw string section bytes (without trailing `\0\0`).
+@inline(always)
+pub fn StringTableView.raw_bytes(me: StringTableView) -> [u8] {
+    me.data
+}
+
+/// Count the number of strings present in this string section. Zero allocations.
+pub fn StringTableView.count(me: StringTableView) -> u64 {
+    let n: u64 = me.data.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let total: u64 = 1u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let z: u64 = std.bytes.find_byte(me.data, pos, n, 0u8)
+        if z >= n {
+            break
+        }
+        total += 1u64
+        pos = z + 1u64
+    }
+    total
+}
+
+/// Look up a 1-based string byte slice (`index == 0` returns `.Some([])`,
+/// `1..=N` returns `.Some(slice)`, out-of-range returns `.None`). Zero allocations.
+pub fn StringTableView.get_string(me: StringTableView, index: u8) -> Option<[u8]> {
+    if index == 0u8 {
+        return .Some([])
+    }
+    let n: u64 = me.data.len()
+    if n == 0u64 {
+        return .None
+    }
+    let target: u64 = index.to_u64()
+    let current: u64 = 1u64
+    let pos: u64 = 0u64
+    loop {
+        let z: u64 = std.bytes.find_byte(me.data, pos, n, 0u8)
+        if current == target {
+            return .Some(me.data[pos..z])
+        }
+        if z >= n {
+            return .None
+        }
+        pos = z + 1u64
+        current += 1u64
+    }
+}
+
+/// Strict 1-based string byte lookup returning `SmbiosError.InvalidStringIndex`
+/// when `index` is out of range (`index == 0` returns `[]`). Zero allocations.
+pub fn StringTableView.get_string_checked(me: StringTableView, index: u8) -> [u8] fails { SmbiosError } {
+    match me.get_string(index) {
+        .Some(s) => s,
+        .None => fail .InvalidStringIndex { index },
+    }
+}
+
+/// Look up a 1-based string and validate UTF-8 without heap allocation,
+/// returning the validated UTF-8 byte slice.
+pub fn StringTableView.get_utf8_bytes(me: StringTableView, index: u8) -> [u8] fails { SmbiosError } {
+    let raw: [u8] = me.get_string_checked(index)?
+    if !std.bytes.is_valid_utf8(raw) {
+        fail .InvalidUtf8
+    }
+    raw
+}
+
+/// Look up a 1-based string and return an owned UTF-8 `str` (inline for `<= 23`B).
+pub fn StringTableView.get_owned_str(me: StringTableView, index: u8) -> str fails { SmbiosError } {
+    let raw: [u8] = me.get_string_checked(index)?
+    let r: Result<str, std.Malformed> = try { std.bytes.to_str(raw)? }
+    match r {
+        .Ok(s) => s,
+        .Err(_) => fail .InvalidUtf8,
+    }
+}
+
+/// Create a zero-alloc iterator over every string byte slice in this section.
+@inline(always)
+pub fn StringTableView.iter(me: StringTableView) -> StringIter {
+    StringIter {
+        data: me.data,
+        pos: 0u64,
+        done: me.data.len() == 0u64,
+    }
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over all strings in a `StringTableView`.
+@derive(Copy)
+pub struct StringIter {
+    priv data: [u8],
+    priv pos: u64,
+    priv done: bool,
+}
+
+/// Advance the string iterator and yield the next NUL-delimited byte slice.
+pub fn StringIter.next(mut me: StringIter) -> Option<[u8]> {
+    if me.done {
+        return .None
+    }
+    let n: u64 = me.data.len()
+    let start: u64 = me.pos
+    let z: u64 = std.bytes.find_byte(me.data, start, n, 0u8)
+    if z >= n {
+        me.pos = n
+        me.done = true
+        return .Some(me.data[start..n])
+    }
+    me.pos = z + 1u64
+    .Some(me.data[start..z])
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Raw SMBIOS Structure View
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view over a single SMBIOS structure
+/// (header + formatted area + string section).
+@derive(Copy)
+pub struct RawStructureView {
+    /// Parsed 4-byte SMBIOS structure header.
+    pub header: SmbiosHeader,
+    /// Formatted area including the 4-byte header (so DSP0134 field offsets match 1:1).
+    priv formatted: [u8],
+    /// Unformatted string table section following the formatted area.
+    pub strings: StringTableView,
+    /// Complete wire span of this structure including its trailing `\0\0`.
+    priv raw_span: [u8],
+}
+
+/// Parse a single SMBIOS structure starting at offset `0` of `buf`, returning
+/// `(RawStructureView, total_bytes_consumed)`. Zero heap allocations.
+pub fn RawStructureView.parse_prefix(buf: [u8]) -> (RawStructureView, u64) fails { SmbiosError } {
+    let n: u64 = buf.len()
+    if n < SMBIOS_MIN_STRUCT_LEN {
+        fail .Truncated { needed: SMBIOS_MIN_STRUCT_LEN, available: n }
+    }
+    let header: SmbiosHeader = SmbiosHeader.parse(buf)?
+    let flen: u64 = header.length.to_u64()
+    if flen + 2u64 > n {
+        fail .InvalidStructureHeader { length: header.length }
+    }
+
+    // Locate the mandatory `\0\0` string-table terminator starting at `flen`
+    let str_end: u64 = find_double_zero(buf, flen)?
+    let total_len: u64 = str_end + 2u64
+    let view: RawStructureView = RawStructureView {
+        header,
+        formatted: buf[0u64..flen],
+        strings: StringTableView.from_section(buf[flen..str_end]),
+        raw_span: buf[0u64..total_len],
+    }
+    (view, total_len)
+}
+
+/// Locate the offset of the first `\0\0` pair at or after `start` in `buf`.
+priv fn find_double_zero(buf: [u8], start: u64) -> u64 fails { SmbiosError } {
+    let n: u64 = buf.len()
+    if start + 2u64 > n {
+        fail .UnterminatedStringTable { offset: start }
+    }
+    // Fast path for structures with no strings (immediate `\0\0`)
+    if buf[start] == 0u8 && buf[start + 1u64] == 0u8 {
+        return start
+    }
+    let scan: u64 = start
+    while scan + 1u64 < n {
+        let z: u64 = std.bytes.find_byte(buf, scan, n, 0u8)
+        if z + 1u64 >= n {
+            fail .UnterminatedStringTable { offset: start }
+        }
+        if buf[z + 1u64] == 0u8 {
+            return z
+        }
+        scan = z + 1u64
+    }
+    fail .UnterminatedStringTable { offset: start }
+}
+
+/// Structure type number (`header.struct_type`).
+@inline(always)
+pub fn RawStructureView.struct_type(me: RawStructureView) -> u8 {
+    me.header.struct_type
+}
+
+/// Formatted section length (`header.length`).
+@inline(always)
+pub fn RawStructureView.length(me: RawStructureView) -> u8 {
+    me.header.length
+}
+
+/// Structure handle (`header.handle`).
+@inline(always)
+pub fn RawStructureView.handle(me: RawStructureView) -> u16 {
+    me.header.handle
+}
+
+/// Formatted area bytes (including the 4-byte header).
+@inline(always)
+pub fn RawStructureView.formatted_bytes(me: RawStructureView) -> [u8] {
+    me.formatted
+}
+
+/// Entire wire byte span of this structure (formatted area + strings + `\0\0`).
+@inline(always)
+pub fn RawStructureView.raw_bytes(me: RawStructureView) -> [u8] {
+    me.raw_span
+}
+
+/// Read a single `u8` field at DSP0134 `offset` within the formatted section.
+@inline(always)
+pub fn RawStructureView.field_u8(me: RawStructureView, offset: u64) -> Option<u8> {
+    if offset < me.formatted.len() {
+        .Some(me.formatted[offset])
+    } else {
+        .None
+    }
+}
+
+/// Read a Little-Endian `u16` field at DSP0134 `offset` within the formatted section.
+@inline(always)
+pub fn RawStructureView.field_u16(me: RawStructureView, offset: u64) -> Option<u16> {
+    read_u16_le(me.formatted, offset)
+}
+
+/// Read a Little-Endian `u32` field at DSP0134 `offset` within the formatted section.
+@inline(always)
+pub fn RawStructureView.field_u32(me: RawStructureView, offset: u64) -> Option<u32> {
+    read_u32_le(me.formatted, offset)
+}
+
+/// Read a Little-Endian `u64` field at DSP0134 `offset` within the formatted section.
+@inline(always)
+pub fn RawStructureView.field_u64(me: RawStructureView, offset: u64) -> Option<u64> {
+    read_u64_le(me.formatted, offset)
+}
+
+/// Borrow a contiguous sub-slice `[start..end)` from the formatted section.
+@inline(always)
+pub fn RawStructureView.field_slice(me: RawStructureView, start: u64, end: u64) -> Option<[u8]> {
+    if start <= end && end <= me.formatted.len() {
+        .Some(me.formatted[start..end])
+    } else {
+        .None
+    }
+}
+
+/// Read the 1-based string index byte at DSP0134 `offset` and resolve it against
+/// this structure's `StringTableView`.
+///
+/// Returns `.None` if `offset` is outside the formatted section or if the string
+/// index is out of range; returns `.Some([])` when the stored index is `0`.
+@inline(always)
+pub fn RawStructureView.field_string(me: RawStructureView, offset: u64) -> Option<[u8]> {
+    let .Some(idx) = me.field_u8(offset) else { return .None }
+    me.strings.get_string(idx)
+}
+
+/// Strictly resolve a string field at `offset`, surfacing `InvalidStringIndex`
+/// or `Truncated` when invalid.
+pub fn RawStructureView.field_string_checked(me: RawStructureView, offset: u64) -> [u8] fails { SmbiosError } {
+    let .Some(idx) = me.field_u8(offset) else {
+        fail .Truncated { needed: offset + 1u64, available: me.formatted.len() }
+    }
+    me.strings.get_string_checked(idx)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Structure Table View & Loop-Safe Structure Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view over an in-memory SMBIOS Structure Table.
+@derive(Copy)
+pub struct SmbiosTableView {
+    priv data: [u8],
+    /// Optional SMBIOS specification version (usually sourced from the Entry Point).
+    pub version: Option<SmbiosVersion>,
+    priv max_structures: u32,
+}
+
+/// Wrap raw SMBIOS Structure Table bytes with default safety limits.
+@inline(always)
+pub fn SmbiosTableView.new(data: [u8], version: Option<SmbiosVersion>) -> SmbiosTableView {
+    SmbiosTableView {
+        data,
+        version,
+        max_structures: DEFAULT_MAX_STRUCTURES,
+    }
+}
+
+/// Wrap raw SMBIOS Structure Table bytes with explicit `SmbiosLimits`.
+@inline(always)
+pub fn SmbiosTableView.with_limits(
+    data: [u8],
+    version: Option<SmbiosVersion>,
+    limits: SmbiosLimits,
+) -> SmbiosTableView {
+    SmbiosTableView {
+        data,
+        version,
+        max_structures: limits.max_structures,
+    }
+}
+
+/// Construct a `SmbiosTableView` clamped to a 32-bit Entry Point's `table_length`.
+@inline(always)
+pub fn SmbiosTableView.from_entry_point32(
+    ep: SmbiosEntryPoint32,
+    table_bytes: [u8],
+) -> SmbiosTableView {
+    let lim: u64 = ep.table_length.to_u64()
+    let bounded: [u8] = if lim < table_bytes.len() { table_bytes[0u64..lim] } else { table_bytes }
+    SmbiosTableView.new(bounded, .Some(ep.version()))
+}
+
+/// Construct a `SmbiosTableView` clamped to a 64-bit Entry Point's `table_max_size`.
+@inline(always)
+pub fn SmbiosTableView.from_entry_point64(
+    ep: SmbiosEntryPoint64,
+    table_bytes: [u8],
+) -> SmbiosTableView {
+    let lim: u64 = ep.table_max_size.to_u64()
+    let bounded: [u8] = if lim < table_bytes.len() { table_bytes[0u64..lim] } else { table_bytes }
+    SmbiosTableView.new(bounded, .Some(ep.version()))
+}
+
+/// Return the raw table bytes slice.
+@inline(always)
+pub fn SmbiosTableView.raw_bytes(me: SmbiosTableView) -> [u8] {
+    me.data
+}
+
+/// Create a zero-allocation, guaranteed-terminating `StructureIter` over this table.
+@inline(always)
+pub fn SmbiosTableView.iter(me: SmbiosTableView) -> StructureIter {
+    StructureIter {
+        data: me.data,
+        pos: 0u64,
+        emitted: 0u32,
+        max_structures: me.max_structures,
+        done: false,
+    }
+}
+
+/// Find the first structure matching `handle` (0 heap allocations).
+pub fn SmbiosTableView.find_by_handle(me: SmbiosTableView, handle: u16) -> Option<RawStructureView> {
+    let n: u64 = me.data.len()
+    let pos: u64 = 0u64
+    let emitted: u32 = 0u32
+    while emitted < me.max_structures && pos + SMBIOS_MIN_STRUCT_LEN <= n {
+        let r: Result<(RawStructureView, u64), SmbiosError> = try {
+            RawStructureView.parse_prefix(me.data[pos..n])?
+        }
+        match r {
+            .Ok(pair) => {
+                let st: RawStructureView = pair.0
+                if st.header.handle == handle {
+                    return .Some(st)
+                }
+                if st.header.struct_type == TYPE_END_OF_TABLE {
+                    return .None
+                }
+                pos += pair.1
+                emitted += 1u32
+            }
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+/// Find the first structure matching `struct_type` (0 heap allocations).
+pub fn SmbiosTableView.find_first_type(me: SmbiosTableView, struct_type: u8) -> Option<RawStructureView> {
+    let n: u64 = me.data.len()
+    let pos: u64 = 0u64
+    let emitted: u32 = 0u32
+    while emitted < me.max_structures && pos + SMBIOS_MIN_STRUCT_LEN <= n {
+        let r: Result<(RawStructureView, u64), SmbiosError> = try {
+            RawStructureView.parse_prefix(me.data[pos..n])?
+        }
+        match r {
+            .Ok(pair) => {
+                let st: RawStructureView = pair.0
+                if st.header.struct_type == struct_type {
+                    return .Some(st)
+                }
+                if st.header.struct_type == TYPE_END_OF_TABLE {
+                    return .None
+                }
+                pos += pair.1
+                emitted += 1u32
+            }
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+/// Count all valid structures reachable before Type 127 End-of-Table or buffer end.
+pub fn SmbiosTableView.count_structures(me: SmbiosTableView) -> u32 {
+    let it: StructureIter = me.iter()
+    let count: u32 = 0u32
+    loop {
+        let .Some(_) = it.next() else { break }
+        count += 1u32
+    }
+    count
+}
+
+/// Zero-allocation `@derive(Copy)` streaming iterator over SMBIOS structures.
+///
+/// Termination guarantee: every successful step strictly advances `pos` by at
+/// least `6` bytes (`4`B header + `2`B `\0\0`), stops immediately after yielding
+/// a Type `127` (End-of-Table) structure, stops when `emitted >= max_structures`,
+/// and stops cleanly on any malformed header or missing `\0\0` terminator.
+@derive(Copy)
+pub struct StructureIter {
+    priv data: [u8],
+    priv pos: u64,
+    priv emitted: u32,
+    priv max_structures: u32,
+    priv done: bool,
+}
+
+/// Return the current byte offset within the underlying table buffer.
+@inline(always)
+pub fn StructureIter.offset(me: StructureIter) -> u64 {
+    me.pos
+}
+
+/// Return how many structures have been yielded so far.
+@inline(always)
+pub fn StructureIter.emitted_count(me: StructureIter) -> u32 {
+    me.emitted
+}
+
+/// Yield the next `RawStructureView` or `.None` on End-of-Table, limit, or
+/// buffer exhaustion / malformed trailing bytes. Never loops infinitely.
+pub fn StructureIter.next(mut me: StructureIter) -> Option<RawStructureView> {
+    if me.done {
+        return .None
+    }
+    if me.emitted >= me.max_structures {
+        me.done = true
+        return .None
+    }
+    let n: u64 = me.data.len()
+    if me.pos + SMBIOS_MIN_STRUCT_LEN > n {
+        me.done = true
+        return .None
+    }
+    let rem: [u8] = me.data[me.pos..n]
+    let r: Result<(RawStructureView, u64), SmbiosError> = try { RawStructureView.parse_prefix(rem)? }
+    match r {
+        .Ok(pair) => {
+            let view: RawStructureView = pair.0
+            let consumed: u64 = pair.1
+            // Strictly advances `pos` by >= 6 bytes
+            me.pos += consumed
+            me.emitted += 1u32
+            if view.header.struct_type == TYPE_END_OF_TABLE {
+                me.done = true
+            }
+            .Some(view)
+        }
+        .Err(_) => {
+            me.done = true
+            .None
+        }
+    }
+}
+
+/// Strict variant of `StructureIter.next` that fails with `SmbiosError` if
+/// non-empty trailing bytes form a truncated/malformed structure or exceed
+/// `max_structures`.
+pub fn StructureIter.next_checked(mut me: StructureIter) -> Option<RawStructureView> fails { SmbiosError } {
+    if me.done {
+        return .None
+    }
+    let n: u64 = me.data.len()
+    if me.pos >= n {
+        me.done = true
+        return .None
+    }
+    if me.emitted >= me.max_structures {
+        me.done = true
+        fail .StructureLimitExceeded { count: me.emitted, max: me.max_structures }
+    }
+    let rem: [u8] = me.data[me.pos..n]
+    let pair: (RawStructureView, u64) = RawStructureView.parse_prefix(rem)?
+    let view: RawStructureView = pair.0
+    me.pos += pair.1
+    me.emitted += 1u32
+    if view.header.struct_type == TYPE_END_OF_TABLE {
+        me.done = true
+    }
+    .Some(view)
+}

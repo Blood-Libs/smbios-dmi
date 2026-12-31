@@ -1,0 +1,23 @@
+/// Pure Blood zero-allocation binary codec for the DMTF SMBIOS / DMI
+/// Reference Specification (DSP0134, versions 2.1 through 3.7+):
+/// 32-bit (`_SM_` / `_DMI_`, 31B, dual mod-256 checksums) and 64-bit
+/// (`_SM3_`, 24B, mod-256 checksum) Entry Point parsers & encoders with
+/// autodetection, zero-copy `SmbiosTableView`, `RawStructureView`,
+/// `StringTableView` (1-based `\0\0`-terminated lookup + `StringIter`), and
+/// loop-safe `StructureIter` (stopping at Type 127 End-of-Table or buffer
+/// boundary), typed `@derive(Copy)` zero-allocation views for Types 0, 1
+/// (including mixed-endian RFC 4122 SMBIOS 2.6+ `SystemUuid` formatter),
+/// 2, 3, 4 (`core_count=0xFF -> core_count2`), 7 (`0xFFFF -> max_size2`),
+/// 9, 11, 16 (`0x80000000 -> ext_max_capacity`), 17 (DDR3/DDR4/DDR5 +
+/// `0x7FFF -> extended_size`), 19, 22, 32, 38, 41, 43 (TPM 2.0), 126, and
+/// 127, unified `TypedStructureView` dispatch, zero-alloc
+/// `scan_smbios_summary`, and canonical `SmbiosWriter` with automatic string
+/// tables and checksummed Entry Points.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "smbios_dmi"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
