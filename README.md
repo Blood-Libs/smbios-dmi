@@ -151,6 +151,27 @@ blood test --engine vm
   UUID formatting, all typed views, and `scan_smbios_summary`, plus `std.Tape` property tests
   and zero-trap fuzzing.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `smbios-lib` 0.9.4 using identical fixtures, identical FNV-1a 64-bit output checksums (`171333706018273227`), ABBA interleaving, and `5×` liveness gates. Full harness and all 260 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 253-smbios-dmi Benchmark Workload (DMTF SMBIOS / DMI 3.6 Firmware Tables)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.170 ms/call | 0.706 ms/call | **Blood 4.16× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1908 KiB | 2244 KiB | -15% |
+| **Native ELF binary** (stripped release) | 186.6 KiB | 318.0 KiB | -41% |
+| **Release build time** (cold) | 2.8s | 7.2s | 2.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.211 ms/call | 0.933 ms/call | **Blood 4.43× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 26.3 KiB / **6.5 KiB** | 66.2 KiB / 21.2 KiB | -70% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 13.8 KiB / **5.7 KiB** | 51.6 KiB / 21.4 KiB | -73% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=51 executed=51 passed=51 failed=0 skipped=0 refused=0` (1.09s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 4.16× faster natively** (`0.170 ms` vs `0.706 ms`) and **Blood is 4.43× faster in WASM32** (-73% `Oz` gz), with `0 unsafe`, `caps: []`, -41% native ELF, and -15% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 Inspired by [`jrgerber/smbios-lib`](https://github.com/jrgerber/smbios-lib) (`smbios-lib 0.9.4`,
