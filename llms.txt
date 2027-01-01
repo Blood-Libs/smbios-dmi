@@ -1,0 +1,26 @@
+# smbios-dmi (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep DMTF SMBIOS 2.1-3.7 / DMI firmware hardware table binary codec: _SM_/_SM3_ entry points, 18 typed zero-alloc Copy views (BIOS/System/UUID/CPU/DDR5/TPM), writer & summary scanner
+
+- Version: v0.1.0
+- Package name: smbios_dmi
+- Install: `blood pkg add github:Blood-Libs/smbios-dmi@v0.1.0 --name smbios_dmi`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/smbios-dmi
+- Docs: https://blood-libs.github.io/smbios-dmi/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.170 ms vs Rust 0.706 ms (4.16x Rust/Blood)
+- WASM32: Blood 0.211 ms vs Rust 0.933 ms
+- Native ELF: Blood 186.6 KiB vs Rust 318.0 KiB (-41%)
+- Peak RSS: Blood 1908 KiB vs Rust 2244 KiB (-15%)
+
+## Modules (5 source files, 5732 LOC, 10 pub fn)
+- `entry_point.blood` (382 LOC, 1 pub fn, 3 pub types)
+- `error.blood` (208 LOC, 6 pub fn, 33 pub types)
+- `structs.blood` (1805 LOC, 3 pub fn, 24 pub types)
+- `table.blood` (567 LOC, 0 pub fn, 6 pub types)
+- `writer.blood` (878 LOC, 0 pub fn, 15 pub types)
