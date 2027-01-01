@@ -1,8 +1,18 @@
 # `smbios_dmi` — Pure Blood Zero-Alloc DMTF SMBIOS / DMI Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/smbios-dmi@v0.1.0 --name smbios_dmi` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/smbios-dmi/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/smbios-dmi/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/smbios-dmi@v0.1.0 --name smbios_dmi`
+> **Docs & Benchmarks:** [blood-libs.github.io/smbios-dmi/](https://blood-libs.github.io/smbios-dmi/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Data, Formats & Docs
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.170 ms | 0.706 ms | **Blood 4.16× faster** |
+| WASM32 `Oz` gz | 5.7 KiB | 21.4 KiB | -73% |
+| Native ELF / RSS | 186.6 KiB / 1908 KiB | 318.0 KiB / 2244 KiB | -41% ELF |
+| LLVM Tests | 51/51 passed (1.09s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation binary parser and canonical writer for the **DMTF SMBIOS / DMI
 Reference Specification (DSP0134, versions 2.1 through 3.7+)** in pure **Blood `v0.0.26`**,
